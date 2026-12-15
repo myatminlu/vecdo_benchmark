@@ -1,0 +1,90 @@
+diff --git a/src/customers/history.ts b/src/customers/history.ts
+index bc70551..28d4879 100644
+--- a/src/customers/history.ts
++++ b/src/customers/history.ts
+@@ -13,46 +13,56 @@ export interface OrderHistoryEntry extends Order {
+ /** Most customers have a few dozen orders; the biggest B2B accounts a few hundred. */
+ export const HISTORY_LIMIT = 500;
+ 
+-async function latestPayment(db: Queryable, tenantId: string, orderId: number): Promise<string | null> {
+-  const { rows } = await db.query<{ status: string }>(
+-    'SELECT status FROM payments WHERE tenant_id = $1 AND order_id = $2 ORDER BY updated_at DESC, id DESC LIMIT 1',
+-    [tenantId, orderId],
++/** Latest payment status per order, in one query. */
++async function latestPayments(db: Queryable, tenantId: string, orderIds: number[]): Promise<Map<number, string>> {
++  const { rows } = await db.query<{ orderId: number; status: string }>(
++    `SELECT DISTINCT ON (order_id) order_id AS "orderId", status FROM payments
++      WHERE tenant_id = $1 AND order_id = ANY($2::bigint[])
++      ORDER BY order_id, updated_at DESC, id DESC`,
++    [tenantId, orderIds],
+   );
+-  return rows[0]?.status ?? null;
++  return new Map(rows.map((r) => [r.orderId, r.status]));
+ }
+ 
+-async function latestShipment(db: Queryable, tenantId: string, orderId: number): Promise<string | null> {
+-  const { rows } = await db.query<{ id: string }>(
+-    'SELECT provider_shipment_id AS id FROM shipments WHERE tenant_id = $1 AND order_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1',
+-    [tenantId, orderId],
++async function latestShipments(db: Queryable, tenantId: string, orderIds: number[]): Promise<Map<number, string>> {
++  const { rows } = await db.query<{ orderId: number; id: string }>(
++    `SELECT DISTINCT ON (order_id) order_id AS "orderId", provider_shipment_id AS id FROM shipments
++      WHERE tenant_id = $1 AND order_id = ANY($2::bigint[])
++      ORDER BY order_id, created_at DESC, id DESC`,
++    [tenantId, orderIds],
+   );
+-  return rows[0]?.id ?? null;
++  return new Map(rows.map((r) => [r.orderId, r.id]));
+ }
+ 
+-async function invoiceNumber(db: Queryable, tenantId: string, orderId: number): Promise<string | null> {
+-  const { rows } = await db.query<{ number: string }>('SELECT number FROM invoices WHERE tenant_id = $1 AND order_id = $2 ORDER BY id LIMIT 1', [
+-    tenantId,
+-    orderId,
+-  ]);
+-  return rows[0]?.number ?? null;
++async function invoiceNumbers(db: Queryable, tenantId: string, orderIds: number[]): Promise<Map<number, string>> {
++  const { rows } = await db.query<{ orderId: number; number: string }>(
++    `SELECT DISTINCT ON (order_id) order_id AS "orderId", number FROM invoices
++      WHERE tenant_id = $1 AND order_id = ANY($2::bigint[])
++      ORDER BY order_id, id`,
++    [tenantId, orderIds],
++  );
++  return new Map(rows.map((r) => [r.orderId, r.number]));
+ }
+ 
+ /**
+  * A customer's full order history for the support console: every order, newest first, with its
+- * items, payment, shipment and invoice. Items are loaded in one query; the per-order lookups run in
+- * parallel.
++ * items, payment, shipment and invoice. One query per kind of data, not per order: the console polls
++ * this, and the biggest accounts have hundreds of orders.
+  */
+ export async function customerOrderHistory(db: Queryable, tenantId: string, customerId: number): Promise<OrderHistoryEntry[]> {
+   const orders = await listOrders(db, tenantId, { customerId, limit: HISTORY_LIMIT, offset: 0 });
+-  const items = await itemsForOrders(db, orders.map((o) => o.id));
+-  return Promise.all(
+-    orders.map(async (o) => {
+-      const [paymentStatus, shipmentId, number] = await Promise.all([
+-        latestPayment(db, tenantId, o.id),
+-        latestShipment(db, tenantId, o.id),
+-        invoiceNumber(db, tenantId, o.id),
+-      ]);
+-      return { ...o, items: items.get(o.id) ?? [], paymentStatus, shipmentId, invoiceNumber: number };
+-    }),
+-  );
++  const ids = orders.map((o) => o.id);
++  if (ids.length === 0) return [];
++  // Sequential on purpose: with a plain pool, Promise.all would take four connections per request.
++  const items = await itemsForOrders(db, ids);
++  const payments = await latestPayments(db, tenantId, ids);
++  const shipments = await latestShipments(db, tenantId, ids);
++  const invoices = await invoiceNumbers(db, tenantId, ids);
++  return orders.map((o) => ({
++    ...o,
++    items: items.get(o.id) ?? [],
++    paymentStatus: payments.get(o.id) ?? null,
++    shipmentId: shipments.get(o.id) ?? null,
++    invoiceNumber: invoices.get(o.id) ?? null,
++  }));
+ }

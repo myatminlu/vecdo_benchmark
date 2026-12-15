@@ -1,0 +1,132 @@
+diff --git a/src/reports/daily.ts b/src/reports/daily.ts
+index 9d588c9..e27bcb1 100644
+--- a/src/reports/daily.ts
++++ b/src/reports/daily.ts
+@@ -1,16 +1,48 @@
+ import type { Queryable } from '../lib/db.ts';
+ 
+ export interface DailySales {
+-  day: string; // YYYY-MM-DD
++  day: string; // YYYY-MM-DD, in the tenant's time zone
++  timeZone: string;
+   orders: number;
+   byCurrency: Record<string, number>; // minor units
+ }
+ 
+-/** Sales for one calendar day (UTC). Cancelled orders are excluded. */
++/** Offset of `timeZone` from UTC at instant `at`, in minutes (e.g. +420 for Asia/Ho_Chi_Minh). */
++export function tzOffsetMinutes(timeZone: string, at: Date): number {
++  const parts = new Intl.DateTimeFormat('en-US', {
++    timeZone,
++    hourCycle: 'h23',
++    year: 'numeric',
++    month: '2-digit',
++    day: '2-digit',
++    hour: '2-digit',
++    minute: '2-digit',
++    second: '2-digit',
++  }).formatToParts(at);
++  const get = (type: string) => Number(parts.find((p) => p.type === type)!.value);
++  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
++  return Math.round((asUtc - at.getTime()) / 60_000);
++}
++
++/** UTC instants for the start (inclusive) and end (exclusive) of `day` in `timeZone`. */
++export function dayBounds(day: string, timeZone: string): { from: Date; to: Date } {
++  const utcMidnight = new Date(`${day}T00:00:00Z`);
++  const offset = tzOffsetMinutes(timeZone, utcMidnight);
++  const from = new Date(utcMidnight.getTime() - offset * 60_000);
++  const to = new Date(from.getTime() + 24 * 3600 * 1000);
++  return { from, to };
++}
++
++/**
++ * Sales for one calendar day in the tenant's own time zone (tenants.timezone), so the
++ * report matches what the shop owner sees on their till. Cancelled orders are excluded.
++ */
+ export async function dailySales(db: Queryable, tenantId: string, day: string): Promise<DailySales> {
+   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error(`bad day ${day}`);
+-  const from = new Date(`${day}T00:00:00Z`);
+-  const to = new Date(from.getTime() + 24 * 3600 * 1000);
++  const { rows: t } = await db.query<{ timezone: string }>('SELECT timezone FROM tenants WHERE id = $1', [tenantId]);
++  if (!t[0]) throw new Error(`unknown tenant ${tenantId}`);
++  const timeZone = t[0].timezone;
++  const { from, to } = dayBounds(day, timeZone);
+   const { rows } = await db.query<{ currency: string; n: number; total: number }>(
+     `SELECT currency, count(*)::int AS n, coalesce(sum(total_minor), 0)::bigint AS total
+        FROM orders
+@@ -20,6 +52,7 @@ export async function dailySales(db: Queryable, tenantId: string, day: string):
+   );
+   return {
+     day,
++    timeZone,
+     orders: rows.reduce((s, r) => s + r.n, 0),
+     byCurrency: Object.fromEntries(rows.map((r) => [r.currency, Number(r.total)])),
+   };
+diff --git a/test/reports.test.ts b/test/reports.test.ts
+index 58a6623..9eba58d 100644
+--- a/test/reports.test.ts
++++ b/test/reports.test.ts
+@@ -1,15 +1,21 @@
+-import { afterAll, beforeAll, expect, it } from 'vitest';
+-import { dailySales } from '../src/reports/daily.ts';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { dailySales, dayBounds, tzOffsetMinutes } from '../src/reports/daily.ts';
+ import { setupTestDb, type TestDb } from './helpers/db.ts';
+ import { createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
+ 
+ let db: TestDb;
+ let c: number;
++let hcm: number;
++let ny: number;
+ 
+ beforeAll(async () => {
+   db = await setupTestDb();
+   await createTenant(db.pool, 'acme');
++  await createTenant(db.pool, 'saigon', { timezone: 'Asia/Ho_Chi_Minh' });
++  await createTenant(db.pool, 'nyc', { timezone: 'America/New_York' });
+   c = await createCustomer(db.pool, 'acme');
++  hcm = await createCustomer(db.pool, 'saigon');
++  ny = await createCustomer(db.pool, 'nyc');
+ });
+ 
+ afterAll(() => db.close());
+@@ -20,5 +26,37 @@ it('sums one day by currency and skips cancelled orders', async () => {
+   await insertOrderRow(db.pool, 'acme', c, { total: 700, currency: 'EUR', createdAt: '2026-06-10T12:00:00Z' });
+   await insertOrderRow(db.pool, 'acme', c, { total: 9999, createdAt: '2026-06-10T12:00:00Z', status: 'cancelled' });
+   await insertOrderRow(db.pool, 'acme', c, { total: 5000, createdAt: '2026-06-11T00:00:00Z' });
+-  expect(await dailySales(db.pool, 'acme', '2026-06-10')).toEqual({ day: '2026-06-10', orders: 3, byCurrency: { USD: 3500, EUR: 700 } });
++  expect(await dailySales(db.pool, 'acme', '2026-06-10')).toEqual({ day: '2026-06-10', timeZone: 'UTC', orders: 3, byCurrency: { USD: 3500, EUR: 700 } });
++});
++
++describe('tenant time zones', () => {
++  it('computes offsets', () => {
++    expect(tzOffsetMinutes('Asia/Ho_Chi_Minh', new Date('2026-06-10T00:00:00Z'))).toBe(420);
++    expect(tzOffsetMinutes('America/New_York', new Date('2026-01-10T00:00:00Z'))).toBe(-300);
++    expect(tzOffsetMinutes('America/New_York', new Date('2026-07-10T00:00:00Z'))).toBe(-240);
++  });
++
++  it('uses local midnight as the day boundary', () => {
++    expect(dayBounds('2026-06-10', 'Asia/Ho_Chi_Minh')).toEqual({
++      from: new Date('2026-06-09T17:00:00Z'),
++      to: new Date('2026-06-10T17:00:00Z'),
++    });
++    expect(dayBounds('2026-07-04', 'America/New_York')).toEqual({
++      from: new Date('2026-07-04T04:00:00Z'),
++      to: new Date('2026-07-05T04:00:00Z'),
++    });
++  });
++
++  it('counts a late-evening order on the local day, not the UTC day', async () => {
++    // 23:30 in Saigon on June 10 is 16:30 UTC; 00:30 on June 11 is 17:30 UTC on June 10.
++    await insertOrderRow(db.pool, 'saigon', hcm, { total: 120000, currency: 'VND', createdAt: '2026-06-10T16:30:00Z' });
++    await insertOrderRow(db.pool, 'saigon', hcm, { total: 80000, currency: 'VND', createdAt: '2026-06-10T17:30:00Z' });
++    expect(await dailySales(db.pool, 'saigon', '2026-06-10')).toMatchObject({ orders: 1, byCurrency: { VND: 120000 } });
++    expect(await dailySales(db.pool, 'saigon', '2026-06-11')).toMatchObject({ orders: 1, byCurrency: { VND: 80000 } });
++  });
++
++  it('handles a tenant behind UTC', async () => {
++    await insertOrderRow(db.pool, 'nyc', ny, { total: 4200, createdAt: '2026-07-05T02:00:00Z' }); // July 4, 22:00 local
++    expect(await dailySales(db.pool, 'nyc', '2026-07-04')).toMatchObject({ orders: 1, byCurrency: { USD: 4200 } });
++  });
+ });

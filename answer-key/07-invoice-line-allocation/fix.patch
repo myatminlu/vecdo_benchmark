@@ -1,0 +1,76 @@
+diff --git a/src/invoices/service.ts b/src/invoices/service.ts
+index 8460331..35c71e3 100644
+--- a/src/invoices/service.ts
++++ b/src/invoices/service.ts
+@@ -1,6 +1,6 @@
+ import type { Pool } from '../lib/db.ts';
+ import { withTransaction } from '../lib/db.ts';
+-import { applyBasisPoints } from '../lib/money.ts';
++import { allocateProportionally, applyBasisPoints } from '../lib/money.ts';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { getOrder, itemsForOrder } from '../orders/repo.ts';
+ import { INVOICE_COLS, nextInvoiceNumber, type Invoice, type InvoiceLine } from './repo.ts';
+@@ -34,14 +34,25 @@ export async function createInvoiceForOrder(pool: Pool, tenantId: string, orderI
+     );
+     const invoice = rows[0]!;
+ 
+-    // Per-line breakdown for e-invoicing. The discount and tax rates are the same for every line,
+-    // so each line gets the same percentage applied to its own amount.
++    // Per-line breakdown for e-invoicing. The lines must add up to the header exactly, so the
++    // header's discount and tax are split across the lines (largest remainder), rather than
++    // rounding a percentage on every line, which drifts by a cent or more on most real carts.
++    const amounts = items.map((it) => it.qty * it.unitPriceMinor);
++    const lineDiscounts = allocateProportionally(discount, amounts);
++    const nets = amounts.map((a, i) => a - lineDiscounts[i]!);
++    const lineTaxes = allocateProportionally(tax, nets);
+     const lines: InvoiceLine[] = items.map((it, idx) => {
+-      const amountMinor = it.qty * it.unitPriceMinor;
+-      const discountMinor = applyBasisPoints(amountMinor, discountBp);
+-      const netMinor = amountMinor - discountMinor;
+-      const taxMinor = applyBasisPoints(netMinor, taxRateBp);
+-      return { lineNo: idx + 1, description: `${it.sku} x ${it.qty}`, amountMinor, discountMinor, netMinor, taxMinor, grossMinor: netMinor + taxMinor };
++      const netMinor = nets[idx]!;
++      const taxMinor = lineTaxes[idx]!;
++      return {
++        lineNo: idx + 1,
++        description: `${it.sku} x ${it.qty}`,
++        amountMinor: amounts[idx]!,
++        discountMinor: lineDiscounts[idx]!,
++        netMinor,
++        taxMinor,
++        grossMinor: netMinor + taxMinor,
++      };
+     });
+     for (const l of lines) {
+       await client.query(
+diff --git a/src/lib/money.ts b/src/lib/money.ts
+index b440e6f..03849c2 100644
+--- a/src/lib/money.ts
++++ b/src/lib/money.ts
+@@ -16,3 +16,26 @@ export function applyBasisPoints(amountMinor: number, bp: number): number {
+   const raw = (amountMinor * bp) / 10_000;
+   return Math.sign(raw) * Math.round(Math.abs(raw));
+ }
++
++/**
++ * Splits `total` minor units across `weights` in proportion, so that the parts add up to `total`
++ * exactly. Each part is within one minor unit of its exact share (largest-remainder method;
++ * ties go to the earlier weight). Weights and total must be non-negative integers.
++ */
++export function allocateProportionally(total: number, weights: number[]): number[] {
++  const sumW = weights.reduce((s, w) => s + BigInt(w), 0n);
++  if (sumW === 0n) return weights.map(() => 0);
++  const T = BigInt(total);
++  const parts = weights.map((w, i) => {
++    const num = T * BigInt(w);
++    return { i, floor: num / sumW, rem: num % sumW };
++  });
++  let left = T - parts.reduce((s, p) => s + p.floor, 0n);
++  const order = [...parts].sort((a, b) => (a.rem === b.rem ? a.i - b.i : a.rem > b.rem ? -1 : 1));
++  for (const p of order) {
++    if (left === 0n) break;
++    p.floor += 1n;
++    left -= 1n;
++  }
++  return parts.map((p) => Number(p.floor));
++}

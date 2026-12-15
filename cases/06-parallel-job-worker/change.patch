@@ -1,0 +1,118 @@
+diff --git a/src/jobs/worker.ts b/src/jobs/worker.ts
+index 28565df..91d7ff5 100644
+--- a/src/jobs/worker.ts
++++ b/src/jobs/worker.ts
+@@ -7,6 +7,11 @@ export interface WorkerDeps {
+   pool: Pool;
+   redis: Redis;
+   log?: (msg: string, extra?: unknown) => void;
++  /**
++   * Max jobs in flight per worker process. Defaults to the pool size, so we use every
++   * connection we have and never queue on the pool.
++   */
++  concurrency?: number;
+ }
+ 
+ export interface BatchResult {
+@@ -14,18 +19,46 @@ export interface BatchResult {
+   failed: Array<{ job: Job; error: string }>;
+ }
+ 
+-/** Processes jobs in the order they were enqueued. */
++/** Jobs for the same customer must run in order; jobs for different customers are independent. */
++function orderingKey(job: Job): string {
++  const customerId = (job.payload as { customerId?: unknown } | null)?.customerId;
++  return customerId === undefined ? `job:${job.id}` : `${job.tenantId}:${String(customerId)}`;
++}
++
++/**
++ * Processes a batch with up to `concurrency` customers in flight. Jobs for the same customer run
++ * one after another in the order they were enqueued; a failed job is reported and does not stop
++ * the batch.
++ */
+ export async function processBatch(deps: WorkerDeps, jobs: Job[]): Promise<BatchResult> {
+   const result: BatchResult = { ok: 0, failed: [] };
++  const limit = Math.max(1, deps.concurrency ?? deps.pool.options.max ?? 10);
++
++  const groups = new Map<string, Job[]>();
+   for (const job of jobs) {
+-    try {
+-      await handleJob(deps.pool, job);
+-      result.ok += 1;
+-    } catch (err) {
+-      result.failed.push({ job, error: (err as Error).message });
+-      deps.log?.('job failed', { id: job.id, type: job.type, err: (err as Error).message });
+-    }
++    const key = orderingKey(job);
++    const group = groups.get(key);
++    if (group) group.push(job);
++    else groups.set(key, [job]);
+   }
++  const queue = [...groups.values()];
++
++  // Each lane takes the next customer's jobs and runs them in order until the batch is drained.
++  const lane = async () => {
++    for (let group = queue.shift(); group; group = queue.shift()) {
++      for (const job of group) {
++        try {
++          await handleJob(deps.pool, job);
++          result.ok += 1;
++        } catch (err) {
++          result.failed.push({ job, error: (err as Error).message });
++          deps.log?.('job failed', { id: job.id, type: job.type, err: (err as Error).message });
++        }
++      }
++    }
++  };
++
++  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, lane));
+   return result;
+ }
+ 
+diff --git a/test/worker.test.ts b/test/worker.test.ts
+index a23a14d..2626bff 100644
+--- a/test/worker.test.ts
++++ b/test/worker.test.ts
+@@ -42,3 +42,42 @@ it('reports failed jobs without stopping the batch', async () => {
+   expect(res.ok).toBe(1);
+   expect(res.failed).toHaveLength(1);
+ });
++
++it("keeps each customer's jobs in order while running customers concurrently", async () => {
++  const a = await createCustomer(db.pool, 'acme');
++  const b = await createCustomer(db.pool, 'acme');
++  const job = (id: string, type: string, payload: object) => ({ id, type, tenantId: 'acme', payload, enqueuedAt: '' });
++  const res = await processBatch({ pool: db.pool, redis: r.redis, concurrency: 4 }, [
++    job('1', 'subscription.changed', { customerId: a, plan: 'pro', seats: 1 }),
++    job('2', 'subscription.changed', { customerId: b, plan: 'pro', seats: 2 }),
++    job('3', 'subscription.cancelled', { customerId: a }),
++    job('4', 'subscription.changed', { customerId: b, plan: 'team', seats: 9 }),
++  ]);
++  expect(res.ok).toBe(4);
++  const { rows } = await db.pool.query('SELECT customer_id AS "c", plan, seats, status FROM subscriptions WHERE customer_id = ANY($1) ORDER BY customer_id', [[a, b]]);
++  expect(rows).toEqual([
++    { c: a, plan: 'pro', seats: 1, status: 'cancelled' },
++    { c: b, plan: 'team', seats: 9, status: 'active' },
++  ]);
++});
++
++it('runs jobs concurrently and reports every result', async () => {
++  const customers = await Promise.all(Array.from({ length: 40 }, () => createCustomer(db.pool, 'acme')));
++  const jobs = customers.map((c, i) => ({
++    id: `c${i}`,
++    type: 'subscription.changed',
++    tenantId: 'acme',
++    payload: { customerId: c, plan: 'pro', seats: i + 1 },
++    enqueuedAt: '',
++  }));
++  jobs.push({ id: 'bad', type: 'nope', tenantId: 'acme', payload: {} as never, enqueuedAt: '' });
++
++  const started = Date.now();
++  const res = await processBatch({ pool: db.pool, redis: r.redis, concurrency: 5 }, jobs);
++  expect(res.ok).toBe(40);
++  expect(res.failed.map((f) => f.job.id)).toEqual(['bad']);
++  expect(Date.now() - started).toBeLessThan(5000);
++
++  const { rows } = await db.pool.query('SELECT count(*)::int AS n FROM subscriptions WHERE customer_id = ANY($1)', [customers]);
++  expect(rows[0].n).toBe(40);
++});

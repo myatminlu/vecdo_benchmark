@@ -1,0 +1,30 @@
+{
+  "name": "shopcore",
+  "private": true,
+  "version": "0.14.0",
+  "description": "Multi-tenant commerce and billing backend (orders, payments, invoices, shipping, reports)",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "migrate": "tsx src/cli/index.ts migrate",
+    "dev": "tsx watch src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "fastify": "^5.12.9",
+    "ioredis": "^6.2.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "undici": "^8.14.1",
+    "vitest": "^5.1.2"
+  }
+}

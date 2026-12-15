@@ -1,0 +1,56 @@
+diff --git a/src/orders/repo.ts b/src/orders/repo.ts
+index 58c4f01..bdf02dd 100644
+--- a/src/orders/repo.ts
++++ b/src/orders/repo.ts
+@@ -35,18 +35,25 @@ export interface ListOrdersOptions {
+ }
+ 
+ export interface OrderCursor {
+-  createdAt: string; // ISO timestamp of the last order on the previous page
++  /**
++   * created_at of the last order on the previous page, exactly as Postgres stores it
++   * (microsecond precision, UTC). Never round-trip this through a JS Date: Date only
++   * keeps milliseconds, and a truncated cursor silently skips rows.
++   */
++  createdAt: string;
+   id: number;
+ }
+ 
+-export function encodeCursor(order: Pick<Order, 'createdAt' | 'id'>): string {
+-  const c: OrderCursor = { createdAt: new Date(order.createdAt).toISOString(), id: order.id };
++const CURSOR_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
++
++export function encodeCursor(last: { cursorTs: string; id: number }): string {
++  const c: OrderCursor = { createdAt: last.cursorTs, id: last.id };
+   return Buffer.from(JSON.stringify(c)).toString('base64url');
+ }
+ 
+ export function decodeCursor(raw: string): OrderCursor {
+   const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as OrderCursor;
+-  if (typeof c.createdAt !== 'string' || Number.isNaN(Date.parse(c.createdAt)) || !Number.isInteger(c.id)) throw new Error('bad cursor');
++  if (typeof c.createdAt !== 'string' || !CURSOR_TS.test(c.createdAt) || !Number.isInteger(c.id)) throw new Error('bad cursor');
+   return c;
+ }
+ 
+@@ -67,13 +74,17 @@ export async function listOrders(db: Queryable, tenantId: string, opts: ListOrde
+     where += ` AND (created_at, id) < ($${params.length - 1}::timestamptz, $${params.length})`;
+   }
+   params.push(opts.limit + 1);
+-  const { rows } = await db.query<Order>(
+-    `SELECT ${ORDER_COLS} FROM orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
++  const { rows } = await db.query<Order & { cursorTs: string }>(
++    `SELECT ${ORDER_COLS},
++            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "cursorTs"
++       FROM orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+     params,
+   );
+   const hasMore = rows.length > opts.limit;
+-  const orders = hasMore ? rows.slice(0, opts.limit) : rows;
+-  return { orders, nextCursor: hasMore ? encodeCursor(orders[orders.length - 1]!) : null };
++  const page = hasMore ? rows.slice(0, opts.limit) : rows;
++  const nextCursor = hasMore ? encodeCursor(page[page.length - 1]!) : null;
++  const orders = page.map(({ cursorTs: _ts, ...order }) => order);
++  return { orders, nextCursor };
+ }
+ 
+ export async function itemsForOrder(db: Queryable, orderId: number): Promise<OrderItem[]> {

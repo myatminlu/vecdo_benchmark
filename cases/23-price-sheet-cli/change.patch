@@ -1,0 +1,199 @@
+diff --git a/src/catalog/price-sheet.ts b/src/catalog/price-sheet.ts
+new file mode 100644
+index 0000000..415e1c8
+--- /dev/null
++++ b/src/catalog/price-sheet.ts
+@@ -0,0 +1,78 @@
++import { mkdir, readFile, writeFile } from 'node:fs/promises';
++import type { Queryable } from '../lib/db.ts';
++import { decimalsFor } from '../lib/money.ts';
++
++/**
++ * Price sheets: a CSV of a tenant's list prices that the merchandising team edits
++ * and loads back. Columns: sku,name,currency,price (price in major units, e.g. 12.50).
++ */
++export const HEADER = ['sku', 'name', 'currency', 'price'];
++
++/** 1250 USD -> "12.50", 1500 JPY -> "1500". Integer math only. */
++export function toMajor(amountMinor: number, currency: string): string {
++  const d = decimalsFor(currency);
++  if (d === 0) return String(amountMinor);
++  const s = String(amountMinor).padStart(d + 1, '0');
++  return `${s.slice(0, -d)}.${s.slice(-d)}`;
++}
++
++/** "12.5" USD -> 1250. Returns null for anything that isn't a plain non-negative decimal. */
++export function toMinor(value: string, currency: string): number | null {
++  const d = decimalsFor(currency);
++  const m = d === 0 ? /^(\d+)$/.exec(value) : new RegExp(`^(\\d+)(?:\\.(\\d{1,${d}}))?$`).exec(value);
++  if (!m) return null;
++  const frac = (m[2] ?? '').padEnd(d, '0');
++  return Number(m[1]) * 10 ** d + Number(frac || 0);
++}
++
++export async function exportPriceSheet(db: Queryable, tenantId: string, outDir: string, now = new Date()): Promise<{ path: string; rows: number }> {
++  const { rows } = await db.query<{ sku: string; name: string; currency: string; amount_minor: string }>(
++    `SELECT p.sku, p.name, pr.currency, pr.amount_minor
++       FROM products p JOIN prices pr ON pr.tenant_id = p.tenant_id AND pr.sku = p.sku
++      WHERE p.tenant_id = $1
++      ORDER BY p.sku, pr.currency`,
++    [tenantId],
++  );
++  const lines = [HEADER.join(',')];
++  for (const r of rows) lines.push([r.sku, r.name, r.currency, toMajor(Number(r.amount_minor), r.currency)].join(','));
++
++  await mkdir(outDir, { recursive: true });
++  const path = `${outDir}/prices-${tenantId}-${now.toISOString()}.csv`;
++  await writeFile(path, lines.join('\n') + '\n', 'utf8');
++  return { path, rows: rows.length };
++}
++
++export interface ImportResult {
++  updated: number;
++  skipped: { line: number; sku: string; reason: string }[];
++}
++
++export async function importPriceSheet(db: Queryable, tenantId: string, text: string): Promise<ImportResult> {
++  const lines = text.split('\n');
++  const header = lines[0]?.split(',') ?? [];
++  if (header.join(',') !== HEADER.join(',')) throw new Error(`expected header "${HEADER.join(',')}", got "${lines[0]}"`);
++
++  const result: ImportResult = { updated: 0, skipped: [] };
++  for (let i = 1; i < lines.length; i++) {
++    const line = lines[i]!;
++    if (!line.trim()) continue;
++    const [sku = '', , currency = '', price = ''] = line.split(',');
++    const amountMinor = toMinor(price, currency);
++    if (amountMinor === null) {
++      result.skipped.push({ line: i + 1, sku, reason: `bad price "${price}"` });
++      continue;
++    }
++    const res = await db.query(
++      `UPDATE prices SET amount_minor = $4, updated_at = now()
++        WHERE tenant_id = $1 AND sku = $2 AND currency = $3`,
++      [tenantId, sku, currency.toUpperCase(), amountMinor],
++    );
++    if (res.rowCount === 0) result.skipped.push({ line: i + 1, sku, reason: 'unknown sku/currency' });
++    else result.updated++;
++  }
++  return result;
++}
++
++export async function importPriceSheetFile(db: Queryable, tenantId: string, file: string): Promise<ImportResult> {
++  return importPriceSheet(db, tenantId, await readFile(file, 'utf8'));
++}
+diff --git a/src/cli/index.ts b/src/cli/index.ts
+index e64e6dd..7d6bd33 100644
+--- a/src/cli/index.ts
++++ b/src/cli/index.ts
+@@ -2,6 +2,7 @@ import { loadConfig } from '../lib/config.ts';
+ import { createPool } from '../lib/db.ts';
+ import { migrate } from '../lib/migrate.ts';
+ import { dailySales } from '../reports/daily.ts';
++import { exportPriceSheet, importPriceSheetFile } from '../catalog/price-sheet.ts';
+ 
+ type Command = (args: string[]) => Promise<void>;
+ 
+@@ -25,6 +26,29 @@ const commands: Record<string, Command> = {
+       await pool.end();
+     }
+   },
++
++  async 'export-prices'([tenantId, outDir = '.']) {
++    if (!tenantId) throw new Error('usage: export-prices <tenantId> [outDir]');
++    const pool = createPool(loadConfig().databaseUrl);
++    try {
++      const { path, rows } = await exportPriceSheet(pool, tenantId, outDir);
++      console.log(`wrote ${rows} prices to ${path}`);
++    } finally {
++      await pool.end();
++    }
++  },
++
++  async 'import-prices'([tenantId, file]) {
++    if (!tenantId || !file) throw new Error('usage: import-prices <tenantId> <file.csv>');
++    const pool = createPool(loadConfig().databaseUrl);
++    try {
++      const { updated, skipped } = await importPriceSheetFile(pool, tenantId, file);
++      console.log(`updated ${updated} prices, skipped ${skipped.length}`);
++      for (const s of skipped) console.log(`  line ${s.line} (${s.sku}): ${s.reason}`);
++    } finally {
++      await pool.end();
++    }
++  },
+ };
+ 
+ export async function main(argv: string[]): Promise<number> {
+diff --git a/test/price-sheet.test.ts b/test/price-sheet.test.ts
+new file mode 100644
+index 0000000..174b244
+--- /dev/null
++++ b/test/price-sheet.test.ts
+@@ -0,0 +1,67 @@
++import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { exportPriceSheet, importPriceSheet, importPriceSheetFile, toMajor, toMinor } from '../src/catalog/price-sheet.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { createProduct, createTenant } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let dir: string;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  dir = await mkdtemp(join(tmpdir(), 'prices-'));
++  await createTenant(db.pool, 'acme');
++  await createTenant(db.pool, 'other');
++  await createProduct(db.pool, 'acme', 'MUG', { price: 1250 });
++  await createProduct(db.pool, 'acme', 'TEE', { price: 1500, currency: 'JPY' });
++  await createProduct(db.pool, 'other', 'MUG', { price: 999 });
++});
++
++afterAll(() => db.close());
++
++const priceOf = async (tenant: string, sku: string, currency: string) =>
++  Number((await db.pool.query('SELECT amount_minor FROM prices WHERE tenant_id = $1 AND sku = $2 AND currency = $3', [tenant, sku, currency])).rows[0]?.amount_minor);
++
++describe('money conversion', () => {
++  it('formats and parses major units without floats', () => {
++    expect(toMajor(1250, 'USD')).toBe('12.50');
++    expect(toMajor(5, 'USD')).toBe('0.05');
++    expect(toMajor(1500, 'JPY')).toBe('1500');
++    expect(toMinor('12.5', 'USD')).toBe(1250);
++    expect(toMinor('0.07', 'USD')).toBe(7);
++    expect(toMinor('1500', 'JPY')).toBe(1500);
++    expect(toMinor('12.505', 'USD')).toBeNull();
++    expect(toMinor('-1', 'USD')).toBeNull();
++    expect(toMinor('15.5', 'JPY')).toBeNull();
++  });
++});
++
++it('exports only the tenant\'s prices', async () => {
++  const { path, rows } = await exportPriceSheet(db.pool, 'acme', dir);
++  expect(rows).toBe(2);
++  expect(await readFile(path, 'utf8')).toBe('sku,name,currency,price\nMUG,Product MUG,USD,12.50\nTEE,Product TEE,JPY,1500\n');
++});
++
++it('round-trips an edited sheet', async () => {
++  const { path } = await exportPriceSheet(db.pool, 'acme', dir);
++  const edited = (await readFile(path, 'utf8')).replace('12.50', '13.00');
++  const file = join(dir, 'edited.csv');
++  await writeFile(file, edited);
++  const res = await importPriceSheetFile(db.pool, 'acme', file);
++  expect(res).toEqual({ updated: 2, skipped: [] });
++  expect(await priceOf('acme', 'MUG', 'USD')).toBe(1300);
++  expect(await priceOf('other', 'MUG', 'USD')).toBe(999);
++});
++
++it('skips unknown skus and bad prices but applies the rest', async () => {
++  const res = await importPriceSheet(db.pool, 'acme', 'sku,name,currency,price\nMUG,Mug,USD,14.00\nNOPE,Nope,USD,1.00\nTEE,Tee,JPY,abc\n');
++  expect(res.updated).toBe(1);
++  expect(res.skipped.map((s) => [s.line, s.sku])).toEqual([[3, 'NOPE'], [4, 'TEE']]);
++  expect(await priceOf('acme', 'MUG', 'USD')).toBe(1400);
++});
++
++it('rejects a sheet with the wrong header', async () => {
++  await expect(importPriceSheet(db.pool, 'acme', 'sku,price\nMUG,1\n')).rejects.toThrow(/expected header/);
++});

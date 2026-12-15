@@ -1,0 +1,199 @@
+diff --git a/db/migrations/003_job_queue.sql b/db/migrations/003_job_queue.sql
+new file mode 100644
+index 0000000..afb1b88
+--- /dev/null
++++ b/db/migrations/003_job_queue.sql
+@@ -0,0 +1,18 @@
++-- Durable job queue in Postgres. Replaces the Redis list for jobs that must not be lost.
++CREATE TABLE job_queue (
++  id           bigserial PRIMARY KEY,
++  tenant_id    text NOT NULL,
++  type         text NOT NULL,
++  payload      jsonb NOT NULL DEFAULT '{}',
++  run_at       timestamptz NOT NULL DEFAULT now(),
++  attempts     integer NOT NULL DEFAULT 0,
++  max_attempts integer NOT NULL DEFAULT 5,
++  locked_by    text,
++  locked_until timestamptz,
++  last_error   text,
++  done_at      timestamptz,
++  created_at   timestamptz NOT NULL DEFAULT now()
++);
++
++-- Only unfinished jobs are ever scanned by workers.
++CREATE INDEX job_queue_ready_idx ON job_queue (run_at, id) WHERE done_at IS NULL;
+diff --git a/src/jobs/pg-queue.ts b/src/jobs/pg-queue.ts
+new file mode 100644
+index 0000000..a14424d
+--- /dev/null
++++ b/src/jobs/pg-queue.ts
+@@ -0,0 +1,79 @@
++import type { Pool, Queryable } from '../lib/db.ts';
++
++export interface QueuedJob {
++  id: number;
++  tenantId: string;
++  type: string;
++  payload: unknown;
++  attempts: number;
++  maxAttempts: number;
++}
++
++const COLS = 'id, tenant_id AS "tenantId", type, payload, attempts, max_attempts AS "maxAttempts"';
++
++export async function enqueueJob(
++  db: Queryable,
++  job: { tenantId: string; type: string; payload: unknown; runAt?: Date; maxAttempts?: number },
++): Promise<number> {
++  const { rows } = await db.query<{ id: number }>(
++    `INSERT INTO job_queue (tenant_id, type, payload, run_at, max_attempts)
++     VALUES ($1, $2, $3, coalesce($4, now()), coalesce($5, 5)) RETURNING id`,
++    [job.tenantId, job.type, JSON.stringify(job.payload), job.runAt ?? null, job.maxAttempts ?? null],
++  );
++  return rows[0]!.id;
++}
++
++/**
++ * Claims up to `limit` due jobs for `workerId`.
++ *
++ * SKIP LOCKED lets many workers claim at the same time without blocking each other or taking the
++ * same row: a row locked by another claimer is skipped, not waited on. The claim is a lease: if the
++ * worker dies, `locked_until` expires and the job becomes claimable again (at-least-once delivery,
++ * so handlers must be idempotent). `attempts` is incremented at claim time so a job that crashes its
++ * worker still runs out of attempts.
++ */
++export async function claimJobs(pool: Pool, workerId: string, limit: number, leaseMs = 60_000): Promise<QueuedJob[]> {
++  const { rows } = await pool.query<QueuedJob>(
++    `WITH next AS (
++       SELECT id FROM job_queue
++        WHERE done_at IS NULL
++          AND run_at <= now()
++          AND (locked_until IS NULL OR locked_until < now())
++          AND attempts < max_attempts
++        ORDER BY run_at, id
++        LIMIT $2
++        FOR UPDATE SKIP LOCKED
++     )
++     UPDATE job_queue j
++        SET locked_by = $1,
++            locked_until = now() + make_interval(secs => $3::double precision / 1000),
++            attempts = j.attempts + 1
++       FROM next
++      WHERE j.id = next.id
++     RETURNING ${COLS.split(', ').map((c) => `j.${c}`).join(', ')}`,
++    [workerId, limit, leaseMs],
++  );
++  return rows;
++}
++
++/** Marks a job done. Returns false if the lease was lost (another worker owns the job now). */
++export async function completeJob(pool: Pool, id: number, workerId: string): Promise<boolean> {
++  const { rowCount } = await pool.query(
++    `UPDATE job_queue SET done_at = now(), locked_by = NULL, locked_until = NULL
++      WHERE id = $1 AND locked_by = $2 AND done_at IS NULL`,
++    [id, workerId],
++  );
++  return rowCount === 1;
++}
++
++/** Releases a failed job for a later retry with exponential backoff (2^attempts seconds, max 1h). */
++export async function failJob(pool: Pool, id: number, workerId: string, error: string): Promise<boolean> {
++  const { rowCount } = await pool.query(
++    `UPDATE job_queue
++        SET locked_by = NULL, locked_until = NULL, last_error = $3,
++            run_at = now() + make_interval(secs => least(power(2, attempts), 3600))
++      WHERE id = $1 AND locked_by = $2 AND done_at IS NULL`,
++    [id, workerId, error.slice(0, 2000)],
++  );
++  return rowCount === 1;
++}
+diff --git a/src/jobs/pg-worker.ts b/src/jobs/pg-worker.ts
+new file mode 100644
+index 0000000..c52e1b2
+--- /dev/null
++++ b/src/jobs/pg-worker.ts
+@@ -0,0 +1,32 @@
++import { randomUUID } from 'node:crypto';
++import type { Pool } from '../lib/db.ts';
++import { claimJobs, completeJob, failJob, type QueuedJob } from './pg-queue.ts';
++import { handleJob } from './handlers.ts';
++
++export type Handler = (pool: Pool, job: QueuedJob) => Promise<void>;
++
++const defaultHandler: Handler = (pool, job) =>
++  handleJob(pool, { id: String(job.id), type: job.type, tenantId: job.tenantId, payload: job.payload, enqueuedAt: '' });
++
++/** Claims and runs one batch. Returns how many jobs were claimed. */
++export async function runOnce(pool: Pool, workerId: string, opts: { batch?: number; leaseMs?: number; handler?: Handler } = {}): Promise<number> {
++  const handler = opts.handler ?? defaultHandler;
++  const jobs = await claimJobs(pool, workerId, opts.batch ?? 20, opts.leaseMs);
++  for (const job of jobs) {
++    try {
++      await handler(pool, job);
++      await completeJob(pool, job.id, workerId);
++    } catch (err) {
++      await failJob(pool, job.id, workerId, (err as Error).message);
++    }
++  }
++  return jobs.length;
++}
++
++export async function runPgWorker(pool: Pool, signal: AbortSignal, opts: { batch?: number; leaseMs?: number } = {}): Promise<void> {
++  const workerId = `w-${process.pid}-${randomUUID().slice(0, 8)}`;
++  while (!signal.aborted) {
++    const n = await runOnce(pool, workerId, opts);
++    if (n === 0) await new Promise((r) => setTimeout(r, 500));
++  }
++}
+diff --git a/test/pg-queue.test.ts b/test/pg-queue.test.ts
+new file mode 100644
+index 0000000..a85b4f1
+--- /dev/null
++++ b/test/pg-queue.test.ts
+@@ -0,0 +1,46 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { claimJobs, completeJob, enqueueJob, failJob } from '../src/jobs/pg-queue.ts';
++import { runOnce } from '../src/jobs/pg-worker.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { createCustomer, createTenant } from './helpers/fixtures.ts';
++
++let db: TestDb;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  await createTenant(db.pool, 'acme');
++});
++
++afterAll(() => db.close());
++
++describe('pg job queue', () => {
++  it('claims due jobs in order and completes them', async () => {
++    const a = await enqueueJob(db.pool, { tenantId: 'acme', type: 't', payload: { n: 1 } });
++    const b = await enqueueJob(db.pool, { tenantId: 'acme', type: 't', payload: { n: 2 } });
++    await enqueueJob(db.pool, { tenantId: 'acme', type: 't', payload: { n: 3 }, runAt: new Date(Date.now() + 3600_000) });
++    const jobs = await claimJobs(db.pool, 'w1', 10);
++    expect(jobs.map((j) => j.id)).toEqual([a, b]);
++    expect(jobs[0]).toMatchObject({ attempts: 1, payload: { n: 1 } });
++    expect(await claimJobs(db.pool, 'w2', 10)).toEqual([]);
++    expect(await completeJob(db.pool, a, 'w1')).toBe(true);
++    expect(await completeJob(db.pool, b, 'w2')).toBe(false);
++  });
++
++  it('retries failed jobs later', async () => {
++    const id = await enqueueJob(db.pool, { tenantId: 'acme', type: 't', payload: {} });
++    const [job] = await claimJobs(db.pool, 'w1', 10);
++    expect(job!.id).toBe(id);
++    expect(await failJob(db.pool, id, 'w1', 'boom')).toBe(true);
++    const { rows } = await db.pool.query('SELECT last_error, run_at > now() AS later, locked_by FROM job_queue WHERE id = $1', [id]);
++    expect(rows[0]).toEqual({ last_error: 'boom', later: true, locked_by: null });
++  });
++
++  it('runs subscription jobs through the shared handlers', async () => {
++    const c = await createCustomer(db.pool, 'acme');
++    await db.pool.query('UPDATE job_queue SET done_at = now()');
++    await enqueueJob(db.pool, { tenantId: 'acme', type: 'subscription.changed', payload: { customerId: c, plan: 'pro', seats: 2 } });
++    expect(await runOnce(db.pool, 'w1')).toBe(1);
++    const { rows } = await db.pool.query('SELECT plan, seats FROM subscriptions WHERE customer_id = $1', [c]);
++    expect(rows[0]).toEqual({ plan: 'pro', seats: 2 });
++  });
++});

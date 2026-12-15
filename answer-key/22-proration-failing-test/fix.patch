@@ -1,0 +1,47 @@
+diff --git a/src/billing/proration.ts b/src/billing/proration.ts
+index e69c706..459cb57 100644
+--- a/src/billing/proration.ts
++++ b/src/billing/proration.ts
+@@ -1,5 +1,3 @@
+-import { applyRatio } from '../lib/money.ts';
+-
+ const DAY_MS = 24 * 3600 * 1000;
+ 
+ export interface ProrationInput {
+@@ -17,11 +15,15 @@ function wholeDays(from: Date, to: Date): number {
+   return Math.round((to.getTime() - from.getTime()) / DAY_MS);
+ }
+ 
+-/** Credit for the unused part of the period, rounded to the nearest minor unit (see applyRatio). */
++/**
++ * Credit for the unused part of the period, rounded down to the minor unit (never over-credit).
++ * Deliberately not applyRatio: rounding to nearest would credit up to half a minor unit too much on
++ * every plan change, and credits are money we pay out.
++ */
+ export function unusedCredit(input: ProrationInput): number {
+   const total = wholeDays(input.periodStart, input.periodEnd);
+   if (total <= 0) throw new Error('empty billing period');
+   if (input.changeAt < input.periodStart || input.changeAt > input.periodEnd) throw new Error('change outside period');
+   const unused = wholeDays(input.changeAt, input.periodEnd);
+-  return applyRatio(input.amountMinor, unused, total);
++  return Number((BigInt(input.amountMinor) * BigInt(unused)) / BigInt(total));
+ }
+diff --git a/test/proration.test.ts b/test/proration.test.ts
+index bb535bb..377bda8 100644
+--- a/test/proration.test.ts
++++ b/test/proration.test.ts
+@@ -9,12 +9,8 @@ describe('unusedCredit', () => {
+     expect(unusedCredit({ amountMinor: 3000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-21') })).toBe(1000);
+   });
+ 
+-  // Proration goes through applyRatio since the money helpers refactor, so it rounds like every
+-  // other money ratio: half away from zero. 1000 * 8/30 = 266.67 -> 267.
+-  it('rounds to the nearest minor unit, like other money ratios', () => {
+-    expect(unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-23') })).toBe(267);
+-    // 1000 * 7/30 = 233.33 -> 233
+-    expect(unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-24') })).toBe(233);
++  it('rounds down so we never over-credit', () => {
++    expect(unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-23') })).toBe(266);
+   });
+ 
+   it('gives no credit when the change is at period end', () => {

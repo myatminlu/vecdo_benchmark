@@ -1,0 +1,114 @@
+diff --git a/src/catalog/price-sheet.ts b/src/catalog/price-sheet.ts
+index 415e1c8..5999a32 100644
+--- a/src/catalog/price-sheet.ts
++++ b/src/catalog/price-sheet.ts
+@@ -1,4 +1,5 @@
+ import { mkdir, readFile, writeFile } from 'node:fs/promises';
++import { join } from 'node:path';
+ import type { Queryable } from '../lib/db.ts';
+ import { decimalsFor } from '../lib/money.ts';
+ 
+@@ -33,30 +34,79 @@ export async function exportPriceSheet(db: Queryable, tenantId: string, outDir:
+       ORDER BY p.sku, pr.currency`,
+     [tenantId],
+   );
+-  const lines = [HEADER.join(',')];
+-  for (const r of rows) lines.push([r.sku, r.name, r.currency, toMajor(Number(r.amount_minor), r.currency)].join(','));
++  const lines = [HEADER, ...rows.map((r) => [r.sku, r.name, r.currency, toMajor(Number(r.amount_minor), r.currency)])].map(
++    (fields) => fields.map(csvField).join(','),
++  );
+ 
+   await mkdir(outDir, { recursive: true });
+-  const path = `${outDir}/prices-${tenantId}-${now.toISOString()}.csv`;
+-  await writeFile(path, lines.join('\n') + '\n', 'utf8');
++  const path = join(outDir, sheetFileName(tenantId, now));
++  // BOM so Excel reads the file as UTF-8 (otherwise non-ASCII names turn into mojibake);
++  // CRLF as RFC 4180 specifies.
++  await writeFile(path, '\uFEFF' + lines.join('\r\n') + '\r\n', 'utf8');
+   return { path, rows: rows.length };
+ }
+ 
++/** prices-acme-20261215T093005Z.csv: no ':' or other characters Windows rejects in file names. */
++export function sheetFileName(tenantId: string, now: Date): string {
++  const stamp = now.toISOString().slice(0, 19).replace(/[-:]/g, '') + 'Z';
++  return `prices-${tenantId.replace(/[^A-Za-z0-9_-]/g, '_')}-${stamp}.csv`;
++}
++
++/** RFC 4180: quote fields with a comma, quote, CR or LF, and double the quotes inside. */
++function csvField(value: string): string {
++  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
++}
++
++/** RFC 4180 reader. Accepts LF or CRLF line ends and a leading UTF-8 BOM (Excel writes both). */
++export function parseCsv(text: string): string[][] {
++  const src = text.replace(/^\uFEFF/, '');
++  const records: string[][] = [];
++  let record: string[] = [];
++  let field = '';
++  let quoted = false;
++  for (let i = 0; i < src.length; i++) {
++    const c = src[i]!;
++    if (quoted) {
++      if (c === '"' && src[i + 1] === '"') {
++        field += '"';
++        i++;
++      } else if (c === '"') quoted = false;
++      else field += c;
++    } else if (c === '"' && field === '') quoted = true;
++    else if (c === ',') {
++      record.push(field);
++      field = '';
++    } else if (c === '\r' || c === '\n') {
++      if (c === '\r' && src[i + 1] === '\n') i++;
++      record.push(field);
++      records.push(record);
++      record = [];
++      field = '';
++    } else field += c;
++  }
++  if (quoted) throw new Error('unterminated quoted field');
++  if (field !== '' || record.length) {
++    record.push(field);
++    records.push(record);
++  }
++  return records;
++}
++
+ export interface ImportResult {
+   updated: number;
+   skipped: { line: number; sku: string; reason: string }[];
+ }
+ 
+ export async function importPriceSheet(db: Queryable, tenantId: string, text: string): Promise<ImportResult> {
+-  const lines = text.split('\n');
+-  const header = lines[0]?.split(',') ?? [];
+-  if (header.join(',') !== HEADER.join(',')) throw new Error(`expected header "${HEADER.join(',')}", got "${lines[0]}"`);
++  const records = parseCsv(text);
++  const header = (records[0] ?? []).map((h) => h.trim().toLowerCase());
++  if (header.join(',') !== HEADER.join(',')) throw new Error(`expected header "${HEADER.join(',')}", got "${(records[0] ?? []).join(',')}"`);
+ 
+   const result: ImportResult = { updated: 0, skipped: [] };
+-  for (let i = 1; i < lines.length; i++) {
+-    const line = lines[i]!;
+-    if (!line.trim()) continue;
+-    const [sku = '', , currency = '', price = ''] = line.split(',');
++  for (let i = 1; i < records.length; i++) {
++    const fields = records[i]!.map((f) => f.trim());
++    if (fields.every((f) => f === '')) continue;
++    const [sku = '', , currency = '', price = ''] = fields;
+     const amountMinor = toMinor(price, currency);
+     if (amountMinor === null) {
+       result.skipped.push({ line: i + 1, sku, reason: `bad price "${price}"` });
+diff --git a/test/price-sheet.test.ts b/test/price-sheet.test.ts
+index 174b244..29993de 100644
+--- a/test/price-sheet.test.ts
++++ b/test/price-sheet.test.ts
+@@ -41,7 +41,7 @@ describe('money conversion', () => {
+ it('exports only the tenant\'s prices', async () => {
+   const { path, rows } = await exportPriceSheet(db.pool, 'acme', dir);
+   expect(rows).toBe(2);
+-  expect(await readFile(path, 'utf8')).toBe('sku,name,currency,price\nMUG,Product MUG,USD,12.50\nTEE,Product TEE,JPY,1500\n');
++  expect(await readFile(path, 'utf8')).toBe('\uFEFFsku,name,currency,price\r\nMUG,Product MUG,USD,12.50\r\nTEE,Product TEE,JPY,1500\r\n');
+ });
+ 
+ it('round-trips an edited sheet', async () => {

@@ -1,0 +1,125 @@
+diff --git a/jobs-py/fxjobs/convert.py b/jobs-py/fxjobs/convert.py
+new file mode 100644
+index 0000000..67813d2
+--- /dev/null
++++ b/jobs-py/fxjobs/convert.py
+@@ -0,0 +1,49 @@
++"""Converts order totals to USD for the monthly finance report."""
++from __future__ import annotations
++
++import pandas as pd
++
++from .minor import decimals_for
++
++
++def to_usd(orders: pd.DataFrame, rates: pd.DataFrame) -> pd.DataFrame:
++    """Adds `usd_per_unit` and `total_usd_minor` (US cents) to each order.
++
++    Each order is converted at the treasury rate in force when the order was placed.
++    USD orders are passed through at 1.0. Raises ValueError if a currency has no rate.
++    """
++    usd = orders["currency"] == "USD"
++    other = orders.loc[~usd].sort_values("created_at")
++
++    # merge_asof matches each order to the closest rate for its currency. The treasury feed
++    # publishes once a day, so the closest rate is the one for the order's trading day.
++    merged = pd.merge_asof(
++        other,
++        rates.sort_values("effective_at"),
++        left_on="created_at",
++        right_on="effective_at",
++        by="currency",
++        direction="nearest",
++    )
++    missing = merged.loc[merged["usd_per_unit"].isna(), "currency"].unique()
++    if len(missing):
++        raise ValueError(f"no FX rate for: {', '.join(sorted(missing))}")
++    merged = merged.drop(columns=["effective_at"])
++
++    passthrough = orders.loc[usd].assign(usd_per_unit=1.0)
++    out = pd.concat([merged, passthrough], ignore_index=True)
++
++    major = out["total_minor"] / (10 ** out["currency"].map(decimals_for))
++    out["total_usd_minor"] = (major * out["usd_per_unit"] * 100).round().astype("int64")
++    return out.sort_values("order_id", ignore_index=True)
++
++
++def monthly_revenue_usd(orders: pd.DataFrame, rates: pd.DataFrame) -> pd.DataFrame:
++    """USD revenue per tenant per calendar month (UTC), in cents."""
++    conv = to_usd(orders, rates)
++    conv["month"] = conv["created_at"].dt.strftime("%Y-%m")
++    return (
++        conv.groupby(["tenant_id", "month"], as_index=False)["total_usd_minor"]
++        .sum()
++        .sort_values(["tenant_id", "month"], ignore_index=True)
++    )
+diff --git a/jobs-py/tests/test_convert.py b/jobs-py/tests/test_convert.py
+new file mode 100644
+index 0000000..df55bed
+--- /dev/null
++++ b/jobs-py/tests/test_convert.py
+@@ -0,0 +1,64 @@
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import pandas as pd
++import pytest
++
++from fxjobs.convert import monthly_revenue_usd, to_usd
++
++
++def ts(values):
++    return pd.to_datetime(values, utc=True)
++
++
++@pytest.fixture
++def rates():
++    return pd.DataFrame(
++        {
++            "currency": ["EUR", "EUR", "JPY", "JPY", "VND"],
++            "effective_at": ts(
++                ["2026-03-01T00:00:00Z", "2026-03-02T00:00:00Z", "2026-03-01T00:00:00Z", "2026-03-02T00:00:00Z", "2026-03-01T00:00:00Z"]
++            ),
++            "usd_per_unit": [1.08, 1.10, 0.0067, 0.0068, 0.000039],
++        }
++    )
++
++
++def orders(rows):
++    return pd.DataFrame(rows, columns=["order_id", "tenant_id", "created_at", "currency", "total_minor"]).assign(
++        created_at=lambda d: ts(d["created_at"])
++    )
++
++
++def test_converts_at_the_rate_for_the_order_day(rates):
++    o = orders(
++        [
++            (1, "acme", "2026-03-01T09:00:00Z", "EUR", 10000),  # 100.00 EUR
++            (2, "acme", "2026-03-02T08:30:00Z", "EUR", 10000),
++            (3, "beta", "2026-03-01T10:00:00Z", "JPY", 15000),  # 15,000 JPY (0 decimals)
++            (4, "beta", "2026-03-01T07:00:00Z", "USD", 4999),
++            (5, "saigon", "2026-03-01T03:00:00Z", "VND", 2500000),  # 2,500,000 VND
++        ]
++    )
++    out = to_usd(o, rates)
++    assert out["order_id"].tolist() == [1, 2, 3, 4, 5]
++    assert out["usd_per_unit"].tolist() == [1.08, 1.10, 0.0067, 1.0, 0.000039]
++    assert out["total_usd_minor"].tolist() == [10800, 11000, 10050, 4999, 9750]
++
++
++def test_missing_rate_is_an_error(rates):
++    o = orders([(1, "acme", "2026-03-01T09:00:00Z", "GBP", 100)])
++    with pytest.raises(ValueError, match="GBP"):
++        to_usd(o, rates)
++
++
++def test_monthly_rollup(rates):
++    o = orders(
++        [
++            (1, "acme", "2026-03-01T09:00:00Z", "EUR", 10000),
++            (2, "acme", "2026-03-02T08:30:00Z", "EUR", 10000),
++            (3, "acme", "2026-03-01T07:00:00Z", "USD", 500),
++        ]
++    )
++    assert monthly_revenue_usd(o, rates).to_dict("records") == [{"tenant_id": "acme", "month": "2026-03", "total_usd_minor": 22300}]

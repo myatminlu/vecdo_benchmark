@@ -1,0 +1,170 @@
+diff --git a/src/app.ts b/src/app.ts
+index 67edb15..7d5135c 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -8,6 +8,7 @@ import { catalogRoutes } from './catalog/routes.ts';
+ import { orderRoutes } from './orders/routes.ts';
+ import { invoiceRoutes } from './invoices/routes.ts';
+ import { paymentRoutes } from './payments/routes.ts';
++import { customerRoutes } from './customers/routes.ts';
+ 
+ export interface AppDeps {
+   pool: Pool;
+@@ -31,6 +32,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
+   catalogRoutes(app, deps.pool);
+   orderRoutes(app, { pool: deps.pool, redis: deps.redis });
+   invoiceRoutes(app, deps.pool);
++  customerRoutes(app, deps.pool);
+   paymentRoutes(app, { pool: deps.pool, webhookSecret: deps.config.paymentWebhookSecret });
+   return app;
+ }
+diff --git a/src/customers/history.ts b/src/customers/history.ts
+new file mode 100644
+index 0000000..bc70551
+--- /dev/null
++++ b/src/customers/history.ts
+@@ -0,0 +1,58 @@
++import type { Queryable } from '../lib/db.ts';
++import { itemsForOrders, listOrders, type Order, type OrderItem } from '../orders/repo.ts';
++
++export interface OrderHistoryEntry extends Order {
++  items: OrderItem[];
++  /** Status of the most recent payment attempt, or null if the customer never paid. */
++  paymentStatus: string | null;
++  /** Carrier shipment id of the latest shipment, if shipped. */
++  shipmentId: string | null;
++  invoiceNumber: string | null;
++}
++
++/** Most customers have a few dozen orders; the biggest B2B accounts a few hundred. */
++export const HISTORY_LIMIT = 500;
++
++async function latestPayment(db: Queryable, tenantId: string, orderId: number): Promise<string | null> {
++  const { rows } = await db.query<{ status: string }>(
++    'SELECT status FROM payments WHERE tenant_id = $1 AND order_id = $2 ORDER BY updated_at DESC, id DESC LIMIT 1',
++    [tenantId, orderId],
++  );
++  return rows[0]?.status ?? null;
++}
++
++async function latestShipment(db: Queryable, tenantId: string, orderId: number): Promise<string | null> {
++  const { rows } = await db.query<{ id: string }>(
++    'SELECT provider_shipment_id AS id FROM shipments WHERE tenant_id = $1 AND order_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1',
++    [tenantId, orderId],
++  );
++  return rows[0]?.id ?? null;
++}
++
++async function invoiceNumber(db: Queryable, tenantId: string, orderId: number): Promise<string | null> {
++  const { rows } = await db.query<{ number: string }>('SELECT number FROM invoices WHERE tenant_id = $1 AND order_id = $2 ORDER BY id LIMIT 1', [
++    tenantId,
++    orderId,
++  ]);
++  return rows[0]?.number ?? null;
++}
++
++/**
++ * A customer's full order history for the support console: every order, newest first, with its
++ * items, payment, shipment and invoice. Items are loaded in one query; the per-order lookups run in
++ * parallel.
++ */
++export async function customerOrderHistory(db: Queryable, tenantId: string, customerId: number): Promise<OrderHistoryEntry[]> {
++  const orders = await listOrders(db, tenantId, { customerId, limit: HISTORY_LIMIT, offset: 0 });
++  const items = await itemsForOrders(db, orders.map((o) => o.id));
++  return Promise.all(
++    orders.map(async (o) => {
++      const [paymentStatus, shipmentId, number] = await Promise.all([
++        latestPayment(db, tenantId, o.id),
++        latestShipment(db, tenantId, o.id),
++        invoiceNumber(db, tenantId, o.id),
++      ]);
++      return { ...o, items: items.get(o.id) ?? [], paymentStatus, shipmentId, invoiceNumber: number };
++    }),
++  );
++}
+diff --git a/src/customers/routes.ts b/src/customers/routes.ts
+new file mode 100644
+index 0000000..04b0a63
+--- /dev/null
++++ b/src/customers/routes.ts
+@@ -0,0 +1,15 @@
++import type { FastifyInstance } from 'fastify';
++import type { Pool } from '../lib/db.ts';
++import { notFound } from '../lib/errors.ts';
++import { getCustomer } from './repo.ts';
++import { customerOrderHistory } from './history.ts';
++
++export function customerRoutes(app: FastifyInstance, pool: Pool) {
++  app.get<{ Params: { id: string } }>('/customers/:id/history', async (req) => {
++    const id = Number(req.params.id);
++    if (req.auth.role === 'customer' && req.auth.customerId !== id) throw notFound();
++    const customer = await getCustomer(pool, req.auth.tenantId, id);
++    if (!customer) throw notFound();
++    return { customer, orders: await customerOrderHistory(pool, req.auth.tenantId, id) };
++  });
++}
+diff --git a/test/customer-history.test.ts b/test/customer-history.test.ts
+new file mode 100644
+index 0000000..4e643a0
+--- /dev/null
++++ b/test/customer-history.test.ts
+@@ -0,0 +1,59 @@
++import { afterAll, beforeAll, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let staffKey: string;
++let ada: number;
++let bob: number;
++let bobKey: string;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  ada = await createCustomer(db.pool, 'acme', 'Ada');
++  bob = await createCustomer(db.pool, 'acme', 'Bob');
++  staffKey = await createApiKey(db.pool, 'acme', 'staff');
++  bobKey = await createApiKey(db.pool, 'acme', 'customer', bob);
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++it('returns orders with items, payment, shipment and invoice', async () => {
++  const o1 = await insertOrderRow(db.pool, 'acme', ada, { total: 1200, createdAt: '2026-01-01T10:00:00Z' });
++  const o2 = await insertOrderRow(db.pool, 'acme', ada, { total: 800, createdAt: '2026-02-01T10:00:00Z' });
++  await db.pool.query('INSERT INTO order_items (order_id, tenant_id, sku, qty, unit_price_minor) VALUES ($1, $2, $3, 2, 600)', [o1, 'acme', 'MUG']);
++  await db.pool.query(
++    `INSERT INTO payments (tenant_id, order_id, provider_ref, status, amount_minor, updated_at) VALUES
++       ('acme', $1, 'pi_1', 'failed', 1200, '2026-01-01T10:01:00Z'), ('acme', $1, 'pi_2', 'succeeded', 1200, '2026-01-01T10:05:00Z')`,
++    [o1],
++  );
++  await db.pool.query("INSERT INTO shipments (tenant_id, order_id, provider_shipment_id) VALUES ('acme', $1, 'shp_9')", [o1]);
++  await db.pool.query(
++    `INSERT INTO invoices (tenant_id, number, customer_id, order_id, currency, subtotal_minor, discount_minor, tax_minor, total_minor)
++     VALUES ('acme', 'INV-000001', $1, $2, 'USD', 1200, 0, 0, 1200)`,
++    [ada, o1],
++  );
++
++  const res = await app.inject({ method: 'GET', url: `/customers/${ada}/history`, headers: { 'x-api-key': staffKey } });
++  expect(res.statusCode).toBe(200);
++  const { orders } = res.json();
++  expect(orders.map((o: { id: number }) => o.id)).toEqual([o2, o1]);
++  expect(orders[1]).toMatchObject({ paymentStatus: 'succeeded', shipmentId: 'shp_9', invoiceNumber: 'INV-000001', items: [{ sku: 'MUG', qty: 2 }] });
++  expect(orders[0]).toMatchObject({ paymentStatus: null, shipmentId: null, invoiceNumber: null, items: [] });
++});
++
++it('customers only see their own history', async () => {
++  expect((await app.inject({ method: 'GET', url: `/customers/${ada}/history`, headers: { 'x-api-key': bobKey } })).statusCode).toBe(404);
++  expect((await app.inject({ method: 'GET', url: `/customers/${bob}/history`, headers: { 'x-api-key': bobKey } })).statusCode).toBe(200);
++});

@@ -1,0 +1,41 @@
+diff --git a/db/migrations/003_orders_fulfillment_status.sql b/db/migrations/003_orders_fulfillment_status.sql
+index 5d7add5..6f52b84 100644
+--- a/db/migrations/003_orders_fulfillment_status.sql
++++ b/db/migrations/003_orders_fulfillment_status.sql
+@@ -1,4 +1,35 @@
+ -- orders.status only ever meant fulfilment (pending -> paid -> packed -> shipped -> delivered, or
+ -- cancelled). Payment state lives in payments.status. Name the column for what it is before we add
+ -- more state columns to orders.
+-ALTER TABLE orders RENAME COLUMN status TO fulfillment_status;
++--
++-- Deploys are rolling: the previous release keeps reading and writing orders.status for several
++-- minutes after this runs. So this is only the expand step: add fulfillment_status next to status
++-- and keep the two in step with a trigger, whichever release writes. The contract step (drop the
++-- trigger and orders.status) ships in a later release, once nothing running uses status.
++ALTER TABLE orders ADD COLUMN fulfillment_status text;
++
++CREATE FUNCTION orders_sync_fulfillment_status() RETURNS trigger LANGUAGE plpgsql AS $$
++BEGIN
++  IF TG_OP = 'INSERT' THEN
++    -- The previous release inserts without fulfillment_status (status gets its default); this
++    -- release sets fulfillment_status when it means something other than the default.
++    IF NEW.fulfillment_status IS NULL THEN
++      NEW.fulfillment_status := NEW.status;
++    ELSE
++      NEW.status := NEW.fulfillment_status;
++    END IF;
++  ELSIF NEW.fulfillment_status IS DISTINCT FROM OLD.fulfillment_status THEN
++    NEW.status := NEW.fulfillment_status;
++  ELSIF NEW.status IS DISTINCT FROM OLD.status THEN
++    NEW.fulfillment_status := NEW.status;
++  END IF;
++  RETURN NEW;
++END $$;
++
++CREATE TRIGGER orders_sync_fulfillment_status BEFORE INSERT OR UPDATE ON orders
++  FOR EACH ROW EXECUTE FUNCTION orders_sync_fulfillment_status();
++
++-- Backfill. orders is small enough today to do this in the migration; on a large table, backfill in
++-- batches outside the migration and add NOT NULL afterwards.
++UPDATE orders SET fulfillment_status = status WHERE fulfillment_status IS NULL;
++ALTER TABLE orders ALTER COLUMN fulfillment_status SET NOT NULL;

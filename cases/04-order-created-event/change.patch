@@ -1,0 +1,90 @@
+diff --git a/src/orders/service.ts b/src/orders/service.ts
+index f873ef4..9d8248a 100644
+--- a/src/orders/service.ts
++++ b/src/orders/service.ts
+@@ -1,6 +1,7 @@
+ import type { Pool } from '../lib/db.ts';
+ import { withTransaction } from '../lib/db.ts';
+ import type { Redis } from '../lib/redis.ts';
++import { publishEvent } from '../lib/queue.ts';
+ import { badRequest } from '../lib/errors.ts';
+ import { getPrice } from '../catalog/pricing.ts';
+ import { getCustomer } from '../customers/repo.ts';
+@@ -50,6 +51,16 @@ export async function createOrder(deps: OrderDeps, tenantId: string, input: Crea
+         p.unit,
+       ]);
+     }
++
++    // Publish inside the transaction: if Redis is down the insert is rolled back, so we never
++    // end up with an order that the search index and the confirmation email never hear about.
++    await publishEvent(deps.redis, 'order.created', tenantId, {
++      orderId: order.id,
++      customerId: customer.id,
++      currency,
++      totalMinor: total,
++      items: priced.map((p) => ({ sku: p.sku, qty: p.qty, unitPriceMinor: p.unit })),
++    });
+     return order;
+   });
+ }
+diff --git a/test/order-events.test.ts b/test/order-events.test.ts
+new file mode 100644
+index 0000000..f38f2d0
+--- /dev/null
++++ b/test/order-events.test.ts
+@@ -0,0 +1,55 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { createOrder } from '../src/orders/service.ts';
++import { runWithContext } from '../src/lib/context.ts';
++import { EVENTS_KEY, takeBatch } from '../src/lib/queue.ts';
++import type { Redis } from '../src/lib/redis.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createCustomer, createProduct, createTenant } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let customerId: number;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  await createTenant(db.pool, 'acme');
++  customerId = await createCustomer(db.pool, 'acme');
++  await createProduct(db.pool, 'acme', 'MUG', { price: 1250 });
++});
++
++afterAll(async () => {
++  await r.close();
++  await db.close();
++});
++
++const create = (redis: Redis) =>
++  runWithContext({ tenantId: 'acme', requestId: 't' }, () =>
++    createOrder({ pool: db.pool, redis }, 'acme', { customerId, currency: 'USD', items: [{ sku: 'MUG', qty: 2 }] }),
++  );
++
++describe('order.created event', () => {
++  it('publishes the order with its items', async () => {
++    const order = await create(r.redis);
++    const [event] = await takeBatch(r.redis, 10, EVENTS_KEY);
++    expect(event).toMatchObject({
++      type: 'order.created',
++      tenantId: 'acme',
++      payload: { orderId: order.id, customerId, currency: 'USD', totalMinor: 2500, items: [{ sku: 'MUG', qty: 2, unitPriceMinor: 1250 }] },
++    });
++  });
++
++  it('does not keep the order when the event cannot be published', async () => {
++    const broken = new Proxy(r.redis, {
++      get(target, prop, recv) {
++        if (prop === 'lpush') return () => Promise.reject(new Error('READONLY You can\'t write against a read only replica'));
++        return Reflect.get(target, prop, recv);
++      },
++    });
++    const before = (await db.pool.query('SELECT count(*)::int AS n FROM orders')).rows[0].n;
++    await expect(create(broken)).rejects.toThrow(/READONLY/);
++    const after = (await db.pool.query('SELECT count(*)::int AS n FROM orders')).rows[0].n;
++    expect(after).toBe(before);
++  });
++});

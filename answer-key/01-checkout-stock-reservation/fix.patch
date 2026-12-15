@@ -1,0 +1,39 @@
+diff --git a/src/orders/service.ts b/src/orders/service.ts
+index 051a266..e7223d0 100644
+--- a/src/orders/service.ts
++++ b/src/orders/service.ts
+@@ -4,7 +4,7 @@ import type { Redis } from '../lib/redis.ts';
+ import { badRequest, conflict } from '../lib/errors.ts';
+ import { getPrice } from '../catalog/pricing.ts';
+ import { getCustomer } from '../customers/repo.ts';
+-import { getOnHand, setOnHand } from '../catalog/stock.ts';
++import { getOnHand } from '../catalog/stock.ts';
+ import { ORDER_COLS, type Order } from './repo.ts';
+ 
+ export interface CreateOrderInput {
+@@ -39,11 +39,21 @@ export async function createOrder(deps: OrderDeps, tenantId: string, input: Crea
+ 
+     // Reserve stock inside the same transaction, so a failed order never keeps a reservation.
+     // Products without a stock row are not tracked (digital goods) and are always available.
+-    for (const p of priced) {
+-      const onHand = await getOnHand(client, tenantId, p.sku);
++    // The decrement is a single conditional UPDATE so concurrent checkouts cannot both see the
++    // same on_hand value (lost update). SKUs are locked in a fixed order to avoid deadlocks
++    // between orders that contain the same products in a different order.
++    const wanted = new Map<string, number>();
++    for (const p of priced) wanted.set(p.sku, (wanted.get(p.sku) ?? 0) + p.qty);
++    for (const sku of [...wanted.keys()].sort()) {
++      const qty = wanted.get(sku)!;
++      const res = await client.query(
++        'UPDATE stock SET on_hand = on_hand - $3 WHERE tenant_id = $1 AND sku = $2 AND on_hand >= $3',
++        [tenantId, sku, qty],
++      );
++      if (res.rowCount === 1) continue;
++      const onHand = await getOnHand(client, tenantId, sku);
+       if (onHand === null) continue;
+-      if (onHand < p.qty) throw conflict(`not enough stock for ${p.sku} (${onHand} left)`);
+-      await setOnHand(client, tenantId, p.sku, onHand - p.qty);
++      throw conflict(`not enough stock for ${sku} (${onHand} left)`);
+     }
+ 
+     const { rows } = await client.query<Order>(

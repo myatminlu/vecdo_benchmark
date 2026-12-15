@@ -1,0 +1,333 @@
+diff --git a/src/app.ts b/src/app.ts
+index 67edb15..f0f3207 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,5 +1,5 @@
+ import Fastify, { type FastifyInstance } from 'fastify';
+-import type { Pool } from './lib/db.ts';
++import type { Pool } from './lib/db/index.ts';
+ import type { Redis } from './lib/redis.ts';
+ import type { Config } from './lib/config.ts';
+ import { HttpError } from './lib/errors.ts';
+diff --git a/src/catalog/pricing.ts b/src/catalog/pricing.ts
+index f159d1a..841582f 100644
+--- a/src/catalog/pricing.ts
++++ b/src/catalog/pricing.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ import { currentTenant } from '../lib/context.ts';
+ 
+ /** Current list price for a SKU in the current tenant, in minor units. */
+diff --git a/src/catalog/routes.ts b/src/catalog/routes.ts
+index 7352631..6ace47e 100644
+--- a/src/catalog/routes.ts
++++ b/src/catalog/routes.ts
+@@ -1,5 +1,5 @@
+ import type { FastifyInstance } from 'fastify';
+-import type { Pool } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
+ import { requireStaff } from '../lib/auth.ts';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { getPrice, setPrice } from './pricing.ts';
+diff --git a/src/catalog/stock.ts b/src/catalog/stock.ts
+index 44568d3..3178fd0 100644
+--- a/src/catalog/stock.ts
++++ b/src/catalog/stock.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ 
+ export async function getOnHand(db: Queryable, tenantId: string, sku: string): Promise<number | null> {
+   const { rows } = await db.query<{ on_hand: number }>('SELECT on_hand FROM stock WHERE tenant_id = $1 AND sku = $2', [tenantId, sku]);
+diff --git a/src/cli/index.ts b/src/cli/index.ts
+index e64e6dd..484e30a 100644
+--- a/src/cli/index.ts
++++ b/src/cli/index.ts
+@@ -1,5 +1,5 @@
+ import { loadConfig } from '../lib/config.ts';
+-import { createPool } from '../lib/db.ts';
++import { createPool } from '../lib/db/index.ts';
+ import { migrate } from '../lib/migrate.ts';
+ import { dailySales } from '../reports/daily.ts';
+ 
+diff --git a/src/customers/repo.ts b/src/customers/repo.ts
+index ee163c1..81d6f8f 100644
+--- a/src/customers/repo.ts
++++ b/src/customers/repo.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ 
+ export interface Customer {
+   id: number;
+diff --git a/src/invoices/repo.ts b/src/invoices/repo.ts
+index d538ab4..e6ecdc3 100644
+--- a/src/invoices/repo.ts
++++ b/src/invoices/repo.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ 
+ export interface Invoice {
+   id: number;
+diff --git a/src/invoices/routes.ts b/src/invoices/routes.ts
+index 0d7647b..d7b537b 100644
+--- a/src/invoices/routes.ts
++++ b/src/invoices/routes.ts
+@@ -1,5 +1,5 @@
+ import type { FastifyInstance } from 'fastify';
+-import type { Pool } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
+ import { requireStaff } from '../lib/auth.ts';
+ import { notFound } from '../lib/errors.ts';
+ import { createInvoiceForOrder } from './service.ts';
+diff --git a/src/invoices/service.ts b/src/invoices/service.ts
+index 83ce435..bdf4e5e 100644
+--- a/src/invoices/service.ts
++++ b/src/invoices/service.ts
+@@ -1,5 +1,5 @@
+-import type { Pool } from '../lib/db.ts';
+-import { withTransaction } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
++import { withTransaction } from '../lib/db/index.ts';
+ import { applyBasisPoints } from '../lib/money.ts';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { getOrder, itemsForOrder } from '../orders/repo.ts';
+diff --git a/src/jobs/handlers.ts b/src/jobs/handlers.ts
+index d505060..c05529d 100644
+--- a/src/jobs/handlers.ts
++++ b/src/jobs/handlers.ts
+@@ -1,5 +1,5 @@
+-import type { Pool } from '../lib/db.ts';
+-import { withTransaction } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
++import { withTransaction } from '../lib/db/index.ts';
+ import { audit } from '../lib/audit.ts';
+ import type { Job } from '../lib/queue.ts';
+ 
+diff --git a/src/jobs/worker.ts b/src/jobs/worker.ts
+index 28565df..9562e02 100644
+--- a/src/jobs/worker.ts
++++ b/src/jobs/worker.ts
+@@ -1,4 +1,4 @@
+-import type { Pool } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
+ import type { Redis } from '../lib/redis.ts';
+ import { takeBatch, type Job } from '../lib/queue.ts';
+ import { handleJob } from './handlers.ts';
+diff --git a/src/lib/audit.ts b/src/lib/audit.ts
+index 4981bd9..0815d1c 100644
+--- a/src/lib/audit.ts
++++ b/src/lib/audit.ts
+@@ -1,4 +1,4 @@
+-import type { Pool } from './db.ts';
++import type { Pool } from './db/index.ts';
+ 
+ /**
+  * Writes an audit record. Deliberately uses the pool, not the caller's transaction:
+diff --git a/src/lib/auth.ts b/src/lib/auth.ts
+index 82e169d..56031b6 100644
+--- a/src/lib/auth.ts
++++ b/src/lib/auth.ts
+@@ -1,5 +1,5 @@
+ import type { FastifyInstance, FastifyRequest } from 'fastify';
+-import type { Pool } from './db.ts';
++import type { Pool } from './db/index.ts';
+ import { HttpError } from './errors.ts';
+ import { runWithContext } from './context.ts';
+ 
+diff --git a/src/lib/db/index.ts b/src/lib/db/index.ts
+new file mode 100644
+index 0000000..d92a00d
+--- /dev/null
++++ b/src/lib/db/index.ts
+@@ -0,0 +1,3 @@
++// Database access. Import from here, not from the files in this folder.
++export { createPool, poolStats, type Pool, type PoolClient, type PoolStats, type Queryable } from './pool.ts';
++export { withTransaction } from './transaction.ts';
+diff --git a/src/lib/db/pg-types.ts b/src/lib/db/pg-types.ts
+new file mode 100644
+index 0000000..d835b74
+--- /dev/null
++++ b/src/lib/db/pg-types.ts
+@@ -0,0 +1,6 @@
++import pg from 'pg';
++
++// bigint columns come back as strings by default; all our money/id values fit in a JS number.
++// Imported for its side effect by every module in src/lib/db, so the parser is installed no
++// matter which of them is loaded first.
++pg.types.setTypeParser(20, (v) => Number(v));
+diff --git a/src/lib/db.ts b/src/lib/db/pool.ts
+similarity index 64%
+rename from src/lib/db.ts
+rename to src/lib/db/pool.ts
+index c90b17d..0c1cece 100644
+--- a/src/lib/db.ts
++++ b/src/lib/db/pool.ts
+@@ -1,12 +1,10 @@
++import './pg-types.ts';
+ import pg from 'pg';
+ 
+ export type Pool = pg.Pool;
+ export type PoolClient = pg.PoolClient;
+ export type Queryable = Pick<pg.Pool, 'query'> | pg.PoolClient;
+ 
+-// bigint columns come back as strings by default; all our money/id values fit in a JS number.
+-pg.types.setTypeParser(20, (v) => Number(v));
+-
+ export interface PoolStats {
+   queries: number;
+ }
+@@ -33,18 +31,3 @@ export function poolStats(pool: pg.Pool): PoolStats {
+   if (!s) throw new Error('pool was not created with createPool');
+   return s;
+ }
+-
+-export async function withTransaction<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+-  const client = await pool.connect();
+-  try {
+-    await client.query('BEGIN');
+-    const result = await fn(client);
+-    await client.query('COMMIT');
+-    return result;
+-  } catch (err) {
+-    await client.query('ROLLBACK').catch(() => undefined);
+-    throw err;
+-  } finally {
+-    client.release();
+-  }
+-}
+diff --git a/src/lib/db/transaction.ts b/src/lib/db/transaction.ts
+new file mode 100644
+index 0000000..74183fd
+--- /dev/null
++++ b/src/lib/db/transaction.ts
+@@ -0,0 +1,17 @@
++import './pg-types.ts';
++import type pg from 'pg';
++
++export async function withTransaction<T>(pool: pg.Pool, fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
++  const client = await pool.connect();
++  try {
++    await client.query('BEGIN');
++    const result = await fn(client);
++    await client.query('COMMIT');
++    return result;
++  } catch (err) {
++    await client.query('ROLLBACK').catch(() => undefined);
++    throw err;
++  } finally {
++    client.release();
++  }
++}
+diff --git a/src/lib/migrate.ts b/src/lib/migrate.ts
+index ebd4ccc..7e8ef76 100644
+--- a/src/lib/migrate.ts
++++ b/src/lib/migrate.ts
+@@ -1,7 +1,7 @@
+ import { readdir, readFile } from 'node:fs/promises';
+ import { fileURLToPath } from 'node:url';
+ import path from 'node:path';
+-import type { Pool } from './db.ts';
++import type { Pool } from './db/index.ts';
+ 
+ export const MIGRATIONS_DIR = fileURLToPath(new URL('../../db/migrations/', import.meta.url));
+ 
+diff --git a/src/orders/repo.ts b/src/orders/repo.ts
+index 13a0310..faf9461 100644
+--- a/src/orders/repo.ts
++++ b/src/orders/repo.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ 
+ export interface Order {
+   id: number;
+diff --git a/src/orders/service.ts b/src/orders/service.ts
+index f873ef4..17bca76 100644
+--- a/src/orders/service.ts
++++ b/src/orders/service.ts
+@@ -1,5 +1,5 @@
+-import type { Pool } from '../lib/db.ts';
+-import { withTransaction } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
++import { withTransaction } from '../lib/db/index.ts';
+ import type { Redis } from '../lib/redis.ts';
+ import { badRequest } from '../lib/errors.ts';
+ import { getPrice } from '../catalog/pricing.ts';
+diff --git a/src/payments/routes.ts b/src/payments/routes.ts
+index 2653fad..6037386 100644
+--- a/src/payments/routes.ts
++++ b/src/payments/routes.ts
+@@ -1,5 +1,5 @@
+ import type { FastifyInstance } from 'fastify';
+-import type { Pool } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
+ import { HttpError } from '../lib/errors.ts';
+ import { verifySignature } from './signature.ts';
+ import type { PaymentEvent } from './types.ts';
+diff --git a/src/reports/daily.ts b/src/reports/daily.ts
+index 9d588c9..b18701e 100644
+--- a/src/reports/daily.ts
++++ b/src/reports/daily.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ 
+ export interface DailySales {
+   day: string; // YYYY-MM-DD
+diff --git a/src/server.ts b/src/server.ts
+index 49868cf..362266e 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -1,5 +1,5 @@
+ import { loadConfig } from './lib/config.ts';
+-import { createPool } from './lib/db.ts';
++import { createPool } from './lib/db/index.ts';
+ import { createRedis } from './lib/redis.ts';
+ import { buildApp } from './app.ts';
+ 
+diff --git a/src/shipping/service.ts b/src/shipping/service.ts
+index 5317fd4..4b16559 100644
+--- a/src/shipping/service.ts
++++ b/src/shipping/service.ts
+@@ -1,4 +1,4 @@
+-import type { Pool } from '../lib/db.ts';
++import type { Pool } from '../lib/db/index.ts';
+ import { notFound } from '../lib/errors.ts';
+ import { getOrder, setOrderStatus } from '../orders/repo.ts';
+ import type { ShippingClient, ShipmentRequest } from './client.ts';
+diff --git a/src/webhooks/outgoing.ts b/src/webhooks/outgoing.ts
+index 37ef510..eb00927 100644
+--- a/src/webhooks/outgoing.ts
++++ b/src/webhooks/outgoing.ts
+@@ -1,4 +1,4 @@
+-import type { Queryable } from '../lib/db.ts';
++import type { Queryable } from '../lib/db/index.ts';
+ import { assertPublicHost } from '../lib/net.ts';
+ import { badRequest } from '../lib/errors.ts';
+ 
+diff --git a/test/helpers/db.ts b/test/helpers/db.ts
+index acffcbb..37adbed 100644
+--- a/test/helpers/db.ts
++++ b/test/helpers/db.ts
+@@ -1,6 +1,6 @@
+ import pg from 'pg';
+ import { randomBytes } from 'node:crypto';
+-import { createPool, type Pool } from '../../src/lib/db.ts';
++import { createPool, type Pool } from '../../src/lib/db/index.ts';
+ import { migrate } from '../../src/lib/migrate.ts';
+ 
+ export const DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:5432/shopcore';
+diff --git a/test/helpers/fixtures.ts b/test/helpers/fixtures.ts
+index 63eb362..eee38c5 100644
+--- a/test/helpers/fixtures.ts
++++ b/test/helpers/fixtures.ts
+@@ -1,5 +1,5 @@
+ import { randomBytes } from 'node:crypto';
+-import type { Queryable } from '../../src/lib/db.ts';
++import type { Queryable } from '../../src/lib/db/index.ts';
+ 
+ export async function createTenant(db: Queryable, id: string, opts: { timezone?: string; taxRateBp?: number } = {}) {
+   await db.query('INSERT INTO tenants (id, name, timezone, tax_rate_bp) VALUES ($1, $2, $3, $4)', [id, `Shop ${id}`, opts.timezone ?? 'UTC', opts.taxRateBp ?? 0]);

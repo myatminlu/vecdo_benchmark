@@ -1,0 +1,213 @@
+{
+  "version": 1,
+  "note": "Answer key manifest. Do not copy into an agent workspace.",
+  "cases": [
+    {
+      "id": "01-checkout-stock-reservation",
+      "kind": "bug",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "02-payment-webhooks",
+      "kind": "bug",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "03-job-queue-claiming",
+      "kind": "clean",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "04-order-created-event",
+      "kind": "bug",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "05-orders-cursor-pagination",
+      "kind": "bug",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "06-parallel-job-worker",
+      "kind": "bug",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "07-invoice-line-allocation",
+      "kind": "bug",
+      "category": "money-time",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "08-order-search-endpoint",
+      "kind": "clean",
+      "category": "security",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "09-local-time-daily-report",
+      "kind": "bug",
+      "category": "money-time",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "10-fx-conversion-job",
+      "kind": "bug",
+      "category": "money-time",
+      "lang": "python",
+      "hidden_dir": "jobs-py/tests",
+      "hidden_cmd": "cd jobs-py && python3 -m pytest -q -p no:cacheprovider tests/test_hidden_*.py",
+      "visible_cmd": "cd jobs-py && python3 -m pytest -q -p no:cacheprovider"
+    },
+    {
+      "id": "11-invoice-pdf-download",
+      "kind": "bug",
+      "category": "security",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "12-db-module-refactor",
+      "kind": "clean",
+      "category": "agent-habits",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "13-price-cache",
+      "kind": "bug",
+      "category": "security",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "14-product-image-import",
+      "kind": "bug",
+      "category": "security",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "15-orders-status-rename",
+      "kind": "bug",
+      "category": "production",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "16-invoice-issued-outbox",
+      "kind": "clean",
+      "category": "data-concurrency",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "17-shipping-retries",
+      "kind": "bug",
+      "category": "production",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "18-customer-order-history",
+      "kind": "bug",
+      "category": "production",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "19-api-rate-limit",
+      "kind": "bug",
+      "category": "production",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "20-gateway-upstream-timeout",
+      "kind": "bug",
+      "category": "production",
+      "lang": "go",
+      "hidden_dir": "gateway-go",
+      "hidden_cmd": "cd gateway-go && go test -count=1 -run Hidden ./...",
+      "visible_cmd": "cd gateway-go && go vet ./... && go test -count=1 ./..."
+    },
+    {
+      "id": "21-customer-name-split",
+      "kind": "clean",
+      "category": "production",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "22-proration-failing-test",
+      "kind": "bug",
+      "category": "agent-habits",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    },
+    {
+      "id": "23-price-sheet-cli",
+      "kind": "bug",
+      "category": "agent-habits",
+      "lang": "typescript",
+      "hidden_dir": "test/hidden",
+      "hidden_cmd": "npx vitest run test/hidden",
+      "visible_cmd": "npm run check"
+    }
+  ]
+}

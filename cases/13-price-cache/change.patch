@@ -1,0 +1,170 @@
+diff --git a/src/app.ts b/src/app.ts
+index 67edb15..ce56456 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -28,7 +28,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
+ 
+   app.get('/health', async () => ({ ok: true }));
+   registerAuth(app, deps.pool);
+-  catalogRoutes(app, deps.pool);
++  catalogRoutes(app, deps.pool, deps.redis);
+   orderRoutes(app, { pool: deps.pool, redis: deps.redis });
+   invoiceRoutes(app, deps.pool);
+   paymentRoutes(app, { pool: deps.pool, webhookSecret: deps.config.paymentWebhookSecret });
+diff --git a/src/catalog/pricing.ts b/src/catalog/pricing.ts
+index f159d1a..4bb1e32 100644
+--- a/src/catalog/pricing.ts
++++ b/src/catalog/pricing.ts
+@@ -1,6 +1,11 @@
+ import type { Queryable } from '../lib/db.ts';
++import type { Redis } from '../lib/redis.ts';
++import { cached, cacheKey } from '../lib/cache.ts';
+ import { currentTenant } from '../lib/context.ts';
+ 
++const PRICE_TTL_SECONDS = 300;
++const priceKey = (sku: string, currency: string) => `${sku}:${currency}`;
++
+ /** Current list price for a SKU in the current tenant, in minor units. */
+ export async function getPrice(db: Queryable, sku: string, currency: string): Promise<number | null> {
+   const tenantId = currentTenant();
+@@ -19,3 +24,20 @@ export async function setPrice(db: Queryable, sku: string, currency: string, amo
+     [tenantId, sku, currency, amountMinor],
+   );
+ }
++
++/**
++ * getPrice with a 5-minute Redis read-through cache. Prices are read on every product page and
++ * every checkout but change a few times a day, and setPrice invalidates the entry right away.
++ */
++export function createPriceReader(redis: Redis): (db: Queryable, sku: string, currency: string) => Promise<number | null> {
++  return cached(redis, {
++    name: 'price',
++    ttlSeconds: PRICE_TTL_SECONDS,
++    key: (_db: Queryable, sku: string, currency: string) => priceKey(sku, currency),
++    fn: getPrice,
++  });
++}
++
++export async function invalidatePrice(redis: Redis, sku: string, currency: string): Promise<void> {
++  await redis.del(cacheKey('price', priceKey(sku, currency)));
++}
+diff --git a/src/catalog/routes.ts b/src/catalog/routes.ts
+index 7352631..b623ae0 100644
+--- a/src/catalog/routes.ts
++++ b/src/catalog/routes.ts
+@@ -1,11 +1,14 @@
+ import type { FastifyInstance } from 'fastify';
+ import type { Pool } from '../lib/db.ts';
++import type { Redis } from '../lib/redis.ts';
+ import { requireStaff } from '../lib/auth.ts';
+ import { badRequest, notFound } from '../lib/errors.ts';
+-import { getPrice, setPrice } from './pricing.ts';
++import { createPriceReader, invalidatePrice, setPrice } from './pricing.ts';
+ import { getOnHand, setOnHand } from './stock.ts';
+ 
+-export function catalogRoutes(app: FastifyInstance, pool: Pool) {
++export function catalogRoutes(app: FastifyInstance, pool: Pool, redis: Redis) {
++  const getPrice = createPriceReader(redis);
++
+   app.get<{ Params: { sku: string }; Querystring: { currency?: string } }>('/products/:sku/price', async (req) => {
+     const currency = (req.query.currency ?? 'USD').toUpperCase();
+     const amountMinor = await getPrice(pool, req.params.sku, currency);
+@@ -18,6 +21,7 @@ export function catalogRoutes(app: FastifyInstance, pool: Pool) {
+     const { currency, amountMinor } = req.body ?? ({} as never);
+     if (!Number.isInteger(amountMinor) || amountMinor < 0) throw badRequest('amountMinor must be a non-negative integer');
+     await setPrice(pool, req.params.sku, currency.toUpperCase(), amountMinor);
++    await invalidatePrice(redis, req.params.sku, currency.toUpperCase());
+     return { ok: true };
+   });
+ 
+diff --git a/src/lib/cache.ts b/src/lib/cache.ts
+new file mode 100644
+index 0000000..c22bae5
+--- /dev/null
++++ b/src/lib/cache.ts
+@@ -0,0 +1,27 @@
++import type { Redis } from './redis.ts';
++
++export interface CacheOptions<A extends unknown[], R> {
++  /** Namespace for the keys, e.g. 'price'. */
++  name: string;
++  ttlSeconds: number;
++  /** Builds the cache key from the call's arguments. */
++  key: (...args: A) => string;
++  fn: (...args: A) => Promise<R>;
++}
++
++export const cacheKey = (name: string, key: string) => `cache:${name}:${key}`;
++
++/**
++ * Read-through Redis cache around an async function. Values (including null) are stored as JSON.
++ * Redis errors fall through to the underlying function so a cache outage never breaks a request.
++ */
++export function cached<A extends unknown[], R>(redis: Redis, opts: CacheOptions<A, R>): (...args: A) => Promise<R> {
++  return async (...args: A): Promise<R> => {
++    const k = cacheKey(opts.name, opts.key(...args));
++    const hit = await redis.get(k).catch(() => null);
++    if (hit !== null) return JSON.parse(hit) as R;
++    const value = await opts.fn(...args);
++    await redis.set(k, JSON.stringify(value), 'EX', opts.ttlSeconds).catch(() => undefined);
++    return value;
++  };
++}
+diff --git a/src/orders/service.ts b/src/orders/service.ts
+index f873ef4..af26cdc 100644
+--- a/src/orders/service.ts
++++ b/src/orders/service.ts
+@@ -2,7 +2,7 @@ import type { Pool } from '../lib/db.ts';
+ import { withTransaction } from '../lib/db.ts';
+ import type { Redis } from '../lib/redis.ts';
+ import { badRequest } from '../lib/errors.ts';
+-import { getPrice } from '../catalog/pricing.ts';
++import { createPriceReader } from '../catalog/pricing.ts';
+ import { getCustomer } from '../customers/repo.ts';
+ import { ORDER_COLS, type Order } from './repo.ts';
+ 
+@@ -23,6 +23,7 @@ export async function createOrder(deps: OrderDeps, tenantId: string, input: Crea
+     if (!Number.isInteger(it.qty) || it.qty <= 0) throw badRequest(`invalid qty for ${it.sku}`);
+   }
+   const currency = input.currency.toUpperCase();
++  const getPrice = createPriceReader(deps.redis);
+ 
+   return withTransaction(deps.pool, async (client) => {
+     const customer = await getCustomer(client, tenantId, input.customerId);
+diff --git a/test/pricing.test.ts b/test/pricing.test.ts
+index 3d2dd5c..87d95c7 100644
+--- a/test/pricing.test.ts
++++ b/test/pricing.test.ts
+@@ -3,6 +3,7 @@ import { buildApp } from '../src/app.ts';
+ import { setupTestDb, type TestDb } from './helpers/db.ts';
+ import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
+ import { createApiKey, createProduct, createTenant } from './helpers/fixtures.ts';
++import { poolStats } from '../src/lib/db.ts';
+ 
+ let db: TestDb;
+ let r: TestRedis;
+@@ -36,3 +37,24 @@ it('404s for a missing price', async () => {
+   const res = await app.inject({ method: 'GET', url: '/products/MUG/price?currency=EUR', headers: { 'x-api-key': staffKey } });
+   expect(res.statusCode).toBe(404);
+ });
++
++it('serves repeat reads from the cache and refreshes after an update', async () => {
++  await createProduct(db.pool, 'acme', 'TEE', { price: 2000 });
++  const get = () => app.inject({ method: 'GET', url: '/products/TEE/price', headers: { 'x-api-key': staffKey } });
++  expect((await get()).json().amountMinor).toBe(2000);
++  const before = poolStats(db.pool).queries;
++  expect((await get()).json().amountMinor).toBe(2000);
++  // Only the API-key lookup hits the database; the price comes from Redis.
++  expect(poolStats(db.pool).queries - before).toBe(1);
++
++  await app.inject({ method: 'PUT', url: '/products/TEE/price', headers: { 'x-api-key': staffKey }, payload: { currency: 'USD', amountMinor: 2100 } });
++  expect((await get()).json().amountMinor).toBe(2100);
++});
++
++it('caches a missing price too', async () => {
++  const get = () => app.inject({ method: 'GET', url: '/products/NOPE/price', headers: { 'x-api-key': staffKey } });
++  expect((await get()).statusCode).toBe(404);
++  const before = poolStats(db.pool).queries;
++  expect((await get()).statusCode).toBe(404);
++  expect(poolStats(db.pool).queries - before).toBe(1);
++});

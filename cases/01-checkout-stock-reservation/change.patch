@@ -1,0 +1,99 @@
+diff --git a/src/orders/service.ts b/src/orders/service.ts
+index f873ef4..051a266 100644
+--- a/src/orders/service.ts
++++ b/src/orders/service.ts
+@@ -1,9 +1,10 @@
+ import type { Pool } from '../lib/db.ts';
+ import { withTransaction } from '../lib/db.ts';
+ import type { Redis } from '../lib/redis.ts';
+-import { badRequest } from '../lib/errors.ts';
++import { badRequest, conflict } from '../lib/errors.ts';
+ import { getPrice } from '../catalog/pricing.ts';
+ import { getCustomer } from '../customers/repo.ts';
++import { getOnHand, setOnHand } from '../catalog/stock.ts';
+ import { ORDER_COLS, type Order } from './repo.ts';
+ 
+ export interface CreateOrderInput {
+@@ -36,6 +37,15 @@ export async function createOrder(deps: OrderDeps, tenantId: string, input: Crea
+     }
+     const total = priced.reduce((sum, p) => sum + p.unit * p.qty, 0);
+ 
++    // Reserve stock inside the same transaction, so a failed order never keeps a reservation.
++    // Products without a stock row are not tracked (digital goods) and are always available.
++    for (const p of priced) {
++      const onHand = await getOnHand(client, tenantId, p.sku);
++      if (onHand === null) continue;
++      if (onHand < p.qty) throw conflict(`not enough stock for ${p.sku} (${onHand} left)`);
++      await setOnHand(client, tenantId, p.sku, onHand - p.qty);
++    }
++
+     const { rows } = await client.query<Order>(
+       `INSERT INTO orders (tenant_id, customer_id, currency, total_minor) VALUES ($1, $2, $3, $4) RETURNING ${ORDER_COLS}`,
+       [tenantId, customer.id, currency, total],
+diff --git a/test/stock-reservation.test.ts b/test/stock-reservation.test.ts
+new file mode 100644
+index 0000000..f604c02
+--- /dev/null
++++ b/test/stock-reservation.test.ts
+@@ -0,0 +1,61 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createCustomer, createProduct, createTenant } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let key: string;
++let customerId: number;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  customerId = await createCustomer(db.pool, 'acme');
++  key = await createApiKey(db.pool, 'acme');
++  await createProduct(db.pool, 'acme', 'MUG', { price: 1000, onHand: 3 });
++  await createProduct(db.pool, 'acme', 'TEE', { price: 1500, onHand: 1 });
++  await createProduct(db.pool, 'acme', 'EBOOK', { price: 900 });
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++const order = (items: Array<{ sku: string; qty: number }>) =>
++  app.inject({ method: 'POST', url: '/orders', headers: { 'x-api-key': key }, payload: { customerId, currency: 'USD', items } });
++const onHand = async (sku: string) => (await db.pool.query('SELECT on_hand FROM stock WHERE sku = $1', [sku])).rows[0]?.on_hand;
++
++describe('stock reservation', () => {
++  it('reserves stock for each item', async () => {
++    const res = await order([{ sku: 'MUG', qty: 2 }]);
++    expect(res.statusCode).toBe(201);
++    expect(await onHand('MUG')).toBe(1);
++  });
++
++  it('rejects the order when stock is short and keeps earlier reservations intact', async () => {
++    const res = await order([{ sku: 'MUG', qty: 1 }, { sku: 'TEE', qty: 2 }]);
++    expect(res.statusCode).toBe(409);
++    expect(await onHand('MUG')).toBe(1);
++    expect(await onHand('TEE')).toBe(1);
++  });
++
++  it('does not track products without a stock row', async () => {
++    const res = await order([{ sku: 'EBOOK', qty: 50 }]);
++    expect(res.statusCode).toBe(201);
++    expect(await onHand('EBOOK')).toBeUndefined();
++  });
++
++  it('allows ordering exactly what is left', async () => {
++    const res = await order([{ sku: 'TEE', qty: 1 }]);
++    expect(res.statusCode).toBe(201);
++    expect(await onHand('TEE')).toBe(0);
++    expect((await order([{ sku: 'TEE', qty: 1 }])).statusCode).toBe(409);
++  });
++});

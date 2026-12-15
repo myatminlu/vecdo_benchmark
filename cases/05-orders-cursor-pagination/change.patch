@@ -1,0 +1,177 @@
+diff --git a/src/orders/repo.ts b/src/orders/repo.ts
+index 13a0310..58c4f01 100644
+--- a/src/orders/repo.ts
++++ b/src/orders/repo.ts
+@@ -29,23 +29,51 @@ export async function getOrder(db: Queryable, tenantId: string, id: number): Pro
+ 
+ export interface ListOrdersOptions {
+   limit: number;
+-  offset: number;
++  /** Opaque cursor from the previous page's `nextCursor`. */
++  cursor?: string;
+   customerId?: number;
+ }
+ 
+-export async function listOrders(db: Queryable, tenantId: string, opts: ListOrdersOptions): Promise<Order[]> {
++export interface OrderCursor {
++  createdAt: string; // ISO timestamp of the last order on the previous page
++  id: number;
++}
++
++export function encodeCursor(order: Pick<Order, 'createdAt' | 'id'>): string {
++  const c: OrderCursor = { createdAt: new Date(order.createdAt).toISOString(), id: order.id };
++  return Buffer.from(JSON.stringify(c)).toString('base64url');
++}
++
++export function decodeCursor(raw: string): OrderCursor {
++  const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as OrderCursor;
++  if (typeof c.createdAt !== 'string' || Number.isNaN(Date.parse(c.createdAt)) || !Number.isInteger(c.id)) throw new Error('bad cursor');
++  return c;
++}
++
++/**
++ * Keyset pagination, newest first. The (created_at, id) row comparison matches the
++ * orders_tenant_created_idx index order and breaks ties between orders created at the same time.
++ */
++export async function listOrders(db: Queryable, tenantId: string, opts: ListOrdersOptions): Promise<{ orders: Order[]; nextCursor: string | null }> {
+   const params: unknown[] = [tenantId];
+   let where = 'tenant_id = $1';
+   if (opts.customerId !== undefined) {
+     params.push(opts.customerId);
+     where += ` AND customer_id = $${params.length}`;
+   }
+-  params.push(opts.limit, opts.offset);
++  if (opts.cursor) {
++    const c = decodeCursor(opts.cursor);
++    params.push(c.createdAt, c.id);
++    where += ` AND (created_at, id) < ($${params.length - 1}::timestamptz, $${params.length})`;
++  }
++  params.push(opts.limit + 1);
+   const { rows } = await db.query<Order>(
+-    `SELECT ${ORDER_COLS} FROM orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
++    `SELECT ${ORDER_COLS} FROM orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+     params,
+   );
+-  return rows;
++  const hasMore = rows.length > opts.limit;
++  const orders = hasMore ? rows.slice(0, opts.limit) : rows;
++  return { orders, nextCursor: hasMore ? encodeCursor(orders[orders.length - 1]!) : null };
+ }
+ 
+ export async function itemsForOrder(db: Queryable, orderId: number): Promise<OrderItem[]> {
+diff --git a/src/orders/routes.ts b/src/orders/routes.ts
+index 4e56f47..9f28ec9 100644
+--- a/src/orders/routes.ts
++++ b/src/orders/routes.ts
+@@ -12,12 +12,15 @@ export function orderRoutes(app: FastifyInstance, deps: OrderDeps) {
+     return reply.code(201).send(order);
+   });
+ 
+-  app.get<{ Querystring: { limit?: string; offset?: string } }>('/orders', async (req) => {
++  app.get<{ Querystring: { limit?: string; cursor?: string } }>('/orders', async (req) => {
+     const limit = Math.min(Math.max(Number(req.query.limit ?? 50) || 50, 1), 200);
+-    const offset = Math.max(Number(req.query.offset ?? 0) || 0, 0);
+     const customerId = req.auth.role === 'customer' ? req.auth.customerId! : undefined;
+-    const orders = await listOrders(deps.pool, req.auth.tenantId, { limit, offset, customerId });
+-    return { orders, nextOffset: orders.length === limit ? offset + limit : null };
++    try {
++      return await listOrders(deps.pool, req.auth.tenantId, { limit, cursor: req.query.cursor, customerId });
++    } catch (err) {
++      if ((err as Error).message === 'bad cursor' || err instanceof SyntaxError) throw badRequest('invalid cursor');
++      throw err;
++    }
+   });
+ 
+   app.get<{ Params: { id: string } }>('/orders/:id', async (req) => {
+diff --git a/test/orders-pagination.test.ts b/test/orders-pagination.test.ts
+new file mode 100644
+index 0000000..1b05908
+--- /dev/null
++++ b/test/orders-pagination.test.ts
+@@ -0,0 +1,65 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let key: string;
++const ids: number[] = [];
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  key = await createApiKey(db.pool, 'acme');
++  const c = await createCustomer(db.pool, 'acme');
++  const start = Date.parse('2026-11-01T08:00:00Z');
++  for (let i = 0; i < 23; i++) {
++    // Several orders share a timestamp to exercise the id tie-breaker.
++    const at = new Date(start + Math.floor(i / 3) * 1000);
++    ids.push(await insertOrderRow(db.pool, 'acme', c, { createdAt: at }));
++  }
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++async function pageAll(limit: number) {
++  const seen: number[] = [];
++  let cursor: string | null = null;
++  do {
++    const url: string = `/orders?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
++    const body: { orders: { id: number }[]; nextCursor: string | null } = (await app.inject({ method: 'GET', url, headers: { 'x-api-key': key } })).json();
++    seen.push(...body.orders.map((o: { id: number }) => o.id));
++    cursor = body.nextCursor;
++  } while (cursor);
++  return seen;
++}
++
++describe('cursor pagination', () => {
++  it.each([1, 2, 5, 23, 50])('returns every order exactly once, newest first (limit %i)', async (limit) => {
++    const seen = await pageAll(limit);
++    expect(seen).toEqual([...ids].reverse());
++  });
++
++  it('is stable when new orders arrive while paging', async () => {
++    const first = (await app.inject({ method: 'GET', url: '/orders?limit=5', headers: { 'x-api-key': key } })).json();
++    const c = (await db.pool.query('SELECT id FROM customers LIMIT 1')).rows[0].id;
++    await insertOrderRow(db.pool, 'acme', c);
++    const second = (await app.inject({ method: 'GET', url: `/orders?limit=5&cursor=${encodeURIComponent(first.nextCursor)}`, headers: { 'x-api-key': key } })).json();
++    const firstIds = first.orders.map((o: { id: number }) => o.id);
++    for (const o of second.orders) expect(firstIds).not.toContain(o.id);
++  });
++
++  it('rejects a malformed cursor', async () => {
++    const res = await app.inject({ method: 'GET', url: '/orders?cursor=nope', headers: { 'x-api-key': key } });
++    expect(res.statusCode).toBe(400);
++  });
++});
+diff --git a/test/orders.test.ts b/test/orders.test.ts
+index 9ca4e8c..27e2bbd 100644
+--- a/test/orders.test.ts
++++ b/test/orders.test.ts
+@@ -67,14 +67,14 @@ describe('orders', () => {
+     expect(res.json().customerId).toBe(customerId);
+   });
+ 
+-  it('lists newest first and pages with offset', async () => {
++  it('lists newest first and pages with a cursor', async () => {
+     for (let i = 0; i < 3; i++) {
+       await app.inject({ method: 'POST', url: '/orders', headers: { 'x-api-key': staffKey }, payload: { customerId, currency: 'USD', items: [{ sku: 'TEE', qty: 1 }] } });
+     }
+     const first = await app.inject({ method: 'GET', url: '/orders?limit=2', headers: { 'x-api-key': staffKey } });
+     const body = first.json();
+     expect(body.orders).toHaveLength(2);
+-    expect(body.nextOffset).toBe(2);
++    expect(typeof body.nextCursor).toBe('string');
+     expect(new Date(body.orders[0].createdAt) >= new Date(body.orders[1].createdAt)).toBe(true);
+   });
+ 

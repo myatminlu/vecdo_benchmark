@@ -1,0 +1,38 @@
+diff --git a/src/reports/daily.ts b/src/reports/daily.ts
+index e27bcb1..5c99eaf 100644
+--- a/src/reports/daily.ts
++++ b/src/reports/daily.ts
+@@ -24,13 +24,27 @@ export function tzOffsetMinutes(timeZone: string, at: Date): number {
+   return Math.round((asUtc - at.getTime()) / 60_000);
+ }
+ 
+-/** UTC instants for the start (inclusive) and end (exclusive) of `day` in `timeZone`. */
++/**
++ * The UTC instant of local midnight at the start of `day` in `timeZone`. The offset has to be
++ * read at that instant itself (not at UTC midnight), so resolve it in two passes.
++ */
++function localMidnight(day: string, timeZone: string): Date {
++  const utcMidnight = Date.parse(`${day}T00:00:00Z`);
++  const guess = utcMidnight - tzOffsetMinutes(timeZone, new Date(utcMidnight)) * 60_000;
++  return new Date(utcMidnight - tzOffsetMinutes(timeZone, new Date(guess)) * 60_000);
++}
++
++function nextDay(day: string): string {
++  return new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
++}
++
++/**
++ * UTC instants for the start (inclusive) and end (exclusive) of `day` in `timeZone`.
++ * A local day is not always 24 hours: daylight-saving days are 23 or 25, so the end is the
++ * next local midnight, not start + 24 h.
++ */
+ export function dayBounds(day: string, timeZone: string): { from: Date; to: Date } {
+-  const utcMidnight = new Date(`${day}T00:00:00Z`);
+-  const offset = tzOffsetMinutes(timeZone, utcMidnight);
+-  const from = new Date(utcMidnight.getTime() - offset * 60_000);
+-  const to = new Date(from.getTime() + 24 * 3600 * 1000);
+-  return { from, to };
++  return { from: localMidnight(day, timeZone), to: localMidnight(nextDay(day), timeZone) };
+ }
+ 
+ /**

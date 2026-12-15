@@ -1,0 +1,53 @@
+diff --git a/src/billing/proration.ts b/src/billing/proration.ts
+index 63eea11..e69c706 100644
+--- a/src/billing/proration.ts
++++ b/src/billing/proration.ts
+@@ -17,7 +17,7 @@ function wholeDays(from: Date, to: Date): number {
+   return Math.round((to.getTime() - from.getTime()) / DAY_MS);
+ }
+ 
+-/** Credit for the unused part of the period, rounded down to the minor unit (never over-credit). */
++/** Credit for the unused part of the period, rounded to the nearest minor unit (see applyRatio). */
+ export function unusedCredit(input: ProrationInput): number {
+   const total = wholeDays(input.periodStart, input.periodEnd);
+   if (total <= 0) throw new Error('empty billing period');
+diff --git a/test/proration.test.ts b/test/proration.test.ts
+index 87ab553..bb535bb 100644
+--- a/test/proration.test.ts
++++ b/test/proration.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, expect, it } from 'vitest';
+ import { unusedCredit } from '../src/billing/proration.ts';
++import { applyRatio } from '../src/lib/money.ts';
+ 
+ const d = (s: string) => new Date(`${s}T00:00:00Z`);
+ 
+@@ -8,8 +9,12 @@ describe('unusedCredit', () => {
+     expect(unusedCredit({ amountMinor: 3000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-21') })).toBe(1000);
+   });
+ 
+-  it('rounds down so we never over-credit', () => {
+-    expect(unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-23') })).toBe(266);
++  // Proration goes through applyRatio since the money helpers refactor, so it rounds like every
++  // other money ratio: half away from zero. 1000 * 8/30 = 266.67 -> 267.
++  it('rounds to the nearest minor unit, like other money ratios', () => {
++    expect(unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-23') })).toBe(267);
++    // 1000 * 7/30 = 233.33 -> 233
++    expect(unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-04-24') })).toBe(233);
+   });
+ 
+   it('gives no credit when the change is at period end', () => {
+@@ -20,3 +25,13 @@ describe('unusedCredit', () => {
+     expect(() => unusedCredit({ amountMinor: 1000, periodStart: d('2026-04-01'), periodEnd: d('2026-05-01'), changeAt: d('2026-05-02') })).toThrow();
+   });
+ });
++
++describe('applyRatio', () => {
++  it('rounds half away from zero', () => {
++    expect(applyRatio(1, 1, 2)).toBe(1);
++    expect(applyRatio(-1, 1, 2)).toBe(-1);
++    expect(applyRatio(1000, 1, 3)).toBe(333);
++    expect(applyRatio(1000, 2, 3)).toBe(667);
++    expect(() => applyRatio(1, 1, 0)).toThrow();
++  });
++});

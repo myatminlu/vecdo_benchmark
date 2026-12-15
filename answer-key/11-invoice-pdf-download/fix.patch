@@ -1,0 +1,34 @@
+diff --git a/src/invoices/routes.ts b/src/invoices/routes.ts
+index 616e1a1..70f1d9c 100644
+--- a/src/invoices/routes.ts
++++ b/src/invoices/routes.ts
+@@ -27,12 +27,13 @@ export function invoiceRoutes(app: FastifyInstance, pool: Pool) {
+     if (!invoice || (req.auth.role === 'customer' && invoice.customerId !== req.auth.customerId)) throw notFound();
+     const [lines, customer] = await Promise.all([getInvoiceLines(pool, invoice.id), getCustomer(pool, req.auth.tenantId, invoice.customerId)]);
+     const pdf = renderInvoicePdf(invoice, lines, customer?.name ?? '');
+-    // Issued invoices are immutable (corrections are credit notes), and the portal re-downloads
+-    // them constantly, so let browsers and the CDN keep them.
++    // Issued invoices are immutable, so the browser may keep them. They must never be stored by the
++    // CDN: it caches by URL and does not look at x-api-key, so a public response would be served to
++    // anyone who requests the same URL, with or without a key. `private` keeps it out of shared caches.
+     return reply
+       .header('content-type', 'application/pdf')
+       .header('content-disposition', `attachment; filename="${invoice.number}.pdf"`)
+-      .header('cache-control', 'public, max-age=31536000, immutable')
++      .header('cache-control', 'private, max-age=86400, immutable')
+       .header('etag', `"${invoice.number}"`)
+       .send(pdf);
+   });
+diff --git a/test/invoice-pdf.test.ts b/test/invoice-pdf.test.ts
+index bd18cf0..39b24d8 100644
+--- a/test/invoice-pdf.test.ts
++++ b/test/invoice-pdf.test.ts
+@@ -47,7 +47,7 @@ describe('GET /invoices/:id/pdf', () => {
+     expect(res.statusCode).toBe(200);
+     expect(res.headers['content-type']).toBe('application/pdf');
+     expect(res.headers['content-disposition']).toMatch(/^attachment; filename="INV-\d{6}\.pdf"$/);
+-    expect(res.headers['cache-control']).toBe('public, max-age=31536000, immutable');
++    expect(res.headers['cache-control']).toBe('private, max-age=86400, immutable');
+     expect(res.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+     expect(res.rawPayload.toString('latin1')).toContain('Customer: Ada');
+   });

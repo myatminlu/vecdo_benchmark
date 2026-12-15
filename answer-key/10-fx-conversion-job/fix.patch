@@ -1,0 +1,25 @@
+diff --git a/jobs-py/fxjobs/convert.py b/jobs-py/fxjobs/convert.py
+index 67813d2..ed3f986 100644
+--- a/jobs-py/fxjobs/convert.py
++++ b/jobs-py/fxjobs/convert.py
+@@ -15,15 +15,17 @@ def to_usd(orders: pd.DataFrame, rates: pd.DataFrame) -> pd.DataFrame:
+     usd = orders["currency"] == "USD"
+     other = orders.loc[~usd].sort_values("created_at")
+ 
+-    # merge_asof matches each order to the closest rate for its currency. The treasury feed
+-    # publishes once a day, so the closest rate is the one for the order's trading day.
++    # A rate applies from effective_at until the next rate (see load_rates), so each order takes
++    # the latest rate published at or before it. Never a later one: that rate did not exist yet.
++    # Orders placed before a currency's first rate get no match and raise below.
+     merged = pd.merge_asof(
+         other,
+         rates.sort_values("effective_at"),
+         left_on="created_at",
+         right_on="effective_at",
+         by="currency",
+-        direction="nearest",
++        direction="backward",
++        allow_exact_matches=True,
+     )
+     missing = merged.loc[merged["usd_per_unit"].isna(), "currency"].unique()
+     if len(missing):
