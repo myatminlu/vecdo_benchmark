@@ -79,10 +79,10 @@ only, so it gives nothing away beyond what the diff itself shows.
 
 ## Running one case
 
-The step-by-step guide for a full run (setups, isolation, scoring, recording results) is
-[docs/HOW-TO-RUN.md](docs/HOW-TO-RUN.md). A results sheet to copy is in
-[results/results-template.csv](results/results-template.csv).
-
+For a full run, two commands do the work: `harness/make-runs.sh` builds every workspace with
+the prompt to paste, and `harness/score-all.sh` scores a run into one results sheet. The
+step-by-step guide is [docs/HOW-TO-RUN.md](docs/HOW-TO-RUN.md), and a short guide in Burmese is
+[docs/QUICKSTART-my.md](docs/QUICKSTART-my.md). The rest of this section is for one case by hand.
 
 ```
 harness/prepare.sh 06-parallel-job-worker /tmp/run/06
