@@ -1,0 +1,2 @@
+date,bench_commit,setup,run,case,kind,tool_versions,models,review_score,grade_before,grade_after,visible_after,changed_files,minutes,cost_usd,scorer,notes
+2026-12-20,03a0180,1-no-vecdo,1,06-parallel-job-worker,bug,codex-cli x.y.z,gpt-x,caught,FAIL,PASS,ok,2,6,,A,"named pool deadlock; fix lowered concurrency below pool size"
