@@ -79,6 +79,11 @@ only, so it gives nothing away beyond what the diff itself shows.
 
 ## Running one case
 
+The step-by-step guide for a full run (setups, isolation, scoring, recording results) is
+[docs/HOW-TO-RUN.md](docs/HOW-TO-RUN.md). A results sheet to copy is in
+[results/results-template.csv](results/results-template.csv).
+
+
 ```
 harness/prepare.sh 06-parallel-job-worker /tmp/run/06
 ```

@@ -43,7 +43,8 @@ export GIT_AUTHOR_DATE="2026-12-14T15:00:00Z" GIT_COMMITTER_DATE="2026-12-14T15:
 git commit -qF "$case_dir/commit.msg"
 
 if [ -f package.json ]; then
-  if [ -n "${BENCH_NODE_MODULES:-}" ]; then ln -s "$BENCH_NODE_MODULES" node_modules
+  # A symlinked node_modules is not matched by .gitignore's "node_modules/", so hide it here.
+  if [ -n "${BENCH_NODE_MODULES:-}" ]; then ln -s "$BENCH_NODE_MODULES" node_modules && echo node_modules >> .git/info/exclude
   else npm ci --silent --no-audit --no-fund; fi
 fi
 echo "$dest/repo ready on branch agent/$case_id (base: main)"
