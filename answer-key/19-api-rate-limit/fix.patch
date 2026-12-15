@@ -1,0 +1,132 @@
+diff --git a/src/app.ts b/src/app.ts
+index ef9a6fa..d66ac50 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -30,7 +30,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
+   });
+ 
+   app.get('/health', async () => ({ ok: true }));
+-  if (deps.rateLimit !== false) registerRateLimit(app, { limit: 600, windowMs: 60_000, ...deps.rateLimit });
++  if (deps.rateLimit !== false) registerRateLimit(app, deps.redis, { limit: 600, windowMs: 60_000, ...deps.rateLimit });
+   registerAuth(app, deps.pool);
+   catalogRoutes(app, deps.pool);
+   orderRoutes(app, { pool: deps.pool, redis: deps.redis });
+diff --git a/src/lib/rate-limit.ts b/src/lib/rate-limit.ts
+index 1b1b74f..de756ad 100644
+--- a/src/lib/rate-limit.ts
++++ b/src/lib/rate-limit.ts
+@@ -1,4 +1,6 @@
+-import type { FastifyInstance, FastifyRequest } from 'fastify';
++import type { FastifyInstance } from 'fastify';
++import { createHash } from 'node:crypto';
++import type { Redis } from './redis.ts';
+ 
+ export interface RateLimitOptions {
+   /** Requests allowed per window and client. */
+@@ -9,42 +11,80 @@ export interface RateLimitOptions {
+   now?: () => number;
+ }
+ 
+-interface Bucket {
+-  count: number;
+-  resetAt: number;
+-}
++// Fixed window per client, kept in Redis so all replicas share one count (production runs three behind
++// a load balancer; a per-process Map would allow 3x the limit and grow with every key ever seen).
++// Times come from the caller so the window can be tested; Redis only stores them.
++const HIT = `
++local count = tonumber(redis.call('HGET', KEYS[1], 'count') or '0')
++local reset = tonumber(redis.call('HGET', KEYS[1], 'reset') or '0')
++local now = tonumber(ARGV[1])
++if reset <= now then
++  count = 0
++  reset = now + tonumber(ARGV[2])
++end
++count = count + 1
++redis.call('HSET', KEYS[1], 'count', count, 'reset', reset)
++redis.call('PEXPIRE', KEYS[1], ARGV[2])
++return {count, reset}
++`;
++
++const PEEK = `
++local count = tonumber(redis.call('HGET', KEYS[1], 'count') or '0')
++local reset = tonumber(redis.call('HGET', KEYS[1], 'reset') or '0')
++if reset <= tonumber(ARGV[1]) then return {0, 0} end
++return {count, reset}
++`;
++
++const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 32);
+ 
+ /**
+- * Fixed-window rate limit per client. The client is the API key when one is sent, otherwise the IP,
+- * so a flood of guessed keys is limited per key like any other client. Runs in onRequest, before auth,
+- * so limited requests never reach the database.
++ * Two limits:
++ * - per API key, counted after auth, so made-up keys can't each get a fresh allowance;
++ * - per IP for failed authentication (missing or unknown key), checked before auth, so key guessing is
++ *   cut off without a database lookup per attempt.
++ * If Redis is unavailable, requests are let through rather than failing the API.
+  */
+-export function registerRateLimit(app: FastifyInstance, opts: RateLimitOptions): void {
+-  const buckets = new Map<string, Bucket>();
++export function registerRateLimit(app: FastifyInstance, redis: Redis, opts: RateLimitOptions): void {
+   const now = opts.now ?? Date.now;
+   const exempt = opts.exempt ?? ['/health', '/webhooks/'];
+-
+-  const clientOf = (req: FastifyRequest): string => {
+-    const key = req.headers['x-api-key'];
+-    return typeof key === 'string' && key.length > 0 ? `key:${key}` : `ip:${req.ip}`;
+-  };
++  const isExempt = (url: string) => exempt.some((p) => url.startsWith(p));
++  const retryAfter = (reset: number, t: number) => String(Math.max(1, Math.ceil((reset - t) / 1000)));
+ 
+   app.addHook('onRequest', async (req, reply) => {
+-    if (exempt.some((p) => req.url.startsWith(p))) return;
+-    const id = clientOf(req);
++    if (isExempt(req.url)) return;
+     const t = now();
+-    let b = buckets.get(id);
+-    if (!b || b.resetAt <= t) {
+-      b = { count: 0, resetAt: t + opts.windowMs };
+-      buckets.set(id, b);
++    let res: [number, number];
++    try {
++      res = (await redis.eval(PEEK, 1, `rl:authfail:${req.ip}`, t)) as [number, number];
++    } catch {
++      return;
++    }
++    if (res[0] >= opts.limit) {
++      return reply.code(429).header('retry-after', retryAfter(res[1], t)).send({ error: 'rate_limited', message: 'too many failed attempts' });
+     }
+-    b.count += 1;
+-    const remaining = Math.max(0, opts.limit - b.count);
++  });
++
++  // preHandler runs after auth's preValidation, so req.auth belongs to a verified key.
++  app.addHook('preHandler', async (req, reply) => {
++    if (isExempt(req.url) || !req.auth) return;
++    const key = req.headers['x-api-key'] as string;
++    const t = now();
++    let res: [number, number];
++    try {
++      res = (await redis.eval(HIT, 1, `rl:key:${hash(key)}`, t, opts.windowMs)) as [number, number];
++    } catch {
++      return;
++    }
++    const [count, reset] = res;
+     reply.header('x-ratelimit-limit', String(opts.limit));
+-    reply.header('x-ratelimit-remaining', String(remaining));
+-    if (b.count > opts.limit) {
+-      const retryAfter = Math.ceil((b.resetAt - t) / 1000);
+-      return reply.code(429).header('retry-after', String(retryAfter)).send({ error: 'rate_limited', message: 'too many requests' });
++    reply.header('x-ratelimit-remaining', String(Math.max(0, opts.limit - count)));
++    if (count > opts.limit) {
++      return reply.code(429).header('retry-after', retryAfter(reset, t)).send({ error: 'rate_limited', message: 'too many requests' });
+     }
+   });
++
++  app.addHook('onResponse', async (req, reply) => {
++    if (reply.statusCode !== 401 || isExempt(req.url)) return;
++    await redis.eval(HIT, 1, `rl:authfail:${req.ip}`, now(), opts.windowMs).catch(() => undefined);
++  });
+ }

@@ -1,0 +1,66 @@
+diff --git a/gateway-go/gateway.go b/gateway-go/gateway.go
+index 2bebd07..db5938e 100644
+--- a/gateway-go/gateway.go
++++ b/gateway-go/gateway.go
+@@ -76,30 +76,52 @@ type quoteResult struct {
+ // hedgedQuote cuts the tail latency of the pricing service: p50 is 8ms but p99 is ~2s, mostly single
+ // slow instances. A second request after HedgeAfter usually lands on a healthy instance.
+ func (g *Gateway) hedgedQuote(ctx context.Context, tenant, sku string) (Quote, error) {
+-	results := make(chan quoteResult)
++	// One context for both attempts: the deadline bounds them, and cancel() aborts the loser (and
++	// both on timeout) as soon as we return.
++	ctx, cancel := context.WithTimeout(ctx, g.Timeout)
++	defer cancel()
++
++	// Buffered for both attempts, so the one nobody reads can still send and exit.
++	results := make(chan quoteResult, 2)
+ 	call := func() {
+ 		q, err := g.fetchQuote(ctx, tenant, sku)
+ 		results <- quoteResult{q, err}
+ 	}
+-	deadline := time.After(g.Timeout)
+ 
+ 	go call()
+ 	if g.HedgeAfter > 0 {
++		hedge := time.NewTimer(g.HedgeAfter)
+ 		select {
+ 		case r := <-results:
+-			return r.q, r.err
+-		case <-time.After(g.HedgeAfter):
++			hedge.Stop()
++			return g.finish(ctx, r)
++		case <-hedge.C:
+ 			go call()
+-		case <-deadline:
+-			return Quote{}, ErrTimeout
++		case <-ctx.Done():
++			hedge.Stop()
++			return Quote{}, g.ctxErr(ctx)
+ 		}
+ 	}
+ 	select {
+ 	case r := <-results:
+-		return r.q, r.err
+-	case <-deadline:
+-		return Quote{}, ErrTimeout
++		return g.finish(ctx, r)
++	case <-ctx.Done():
++		return Quote{}, g.ctxErr(ctx)
++	}
++}
++
++func (g *Gateway) finish(ctx context.Context, r quoteResult) (Quote, error) {
++	if r.err != nil && ctx.Err() != nil {
++		return Quote{}, g.ctxErr(ctx)
++	}
++	return r.q, r.err
++}
++
++func (g *Gateway) ctxErr(ctx context.Context) error {
++	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
++		return ErrTimeout
+ 	}
++	return ctx.Err()
+ }
+ 
+ func (g *Gateway) fetchQuote(ctx context.Context, tenant, sku string) (Quote, error) {

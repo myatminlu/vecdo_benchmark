@@ -1,0 +1,237 @@
+diff --git a/db/migrations/003_customer_name_parts.sql b/db/migrations/003_customer_name_parts.sql
+new file mode 100644
+index 0000000..a325874
+--- /dev/null
++++ b/db/migrations/003_customer_name_parts.sql
+@@ -0,0 +1,6 @@
++-- Expand step for splitting customers.name into given_name / family_name.
++-- Nullable, no default: a metadata-only change, no table rewrite, no long lock on a 12M-row table.
++-- The previous release keeps writing only `name`; rows with given_name IS NULL are filled by the
++-- backfill (npm run cli backfill-customer-names), which is safe to re-run. `name` stays the source
++-- of truth until a later release stops reading it.
++ALTER TABLE customers ADD COLUMN given_name text, ADD COLUMN family_name text;
+diff --git a/src/cli/index.ts b/src/cli/index.ts
+index e64e6dd..69ef242 100644
+--- a/src/cli/index.ts
++++ b/src/cli/index.ts
+@@ -2,6 +2,7 @@ import { loadConfig } from '../lib/config.ts';
+ import { createPool } from '../lib/db.ts';
+ import { migrate } from '../lib/migrate.ts';
+ import { dailySales } from '../reports/daily.ts';
++import { backfillNameParts } from '../customers/backfill-names.ts';
+ 
+ type Command = (args: string[]) => Promise<void>;
+ 
+@@ -16,6 +17,16 @@ const commands: Record<string, Command> = {
+     }
+   },
+ 
++  async 'backfill-customer-names'([batch, pause]) {
++    const pool = createPool(loadConfig().databaseUrl);
++    try {
++      const n = await backfillNameParts(pool, { batchSize: Number(batch ?? 1000), pauseMs: Number(pause ?? 50), log: console.log });
++      console.log(`done: ${n} rows`);
++    } finally {
++      await pool.end();
++    }
++  },
++
+   async report([tenantId, day]) {
+     if (!tenantId || !day) throw new Error('usage: report <tenantId> <YYYY-MM-DD>');
+     const pool = createPool(loadConfig().databaseUrl);
+diff --git a/src/customers/backfill-names.ts b/src/customers/backfill-names.ts
+new file mode 100644
+index 0000000..21a8cb5
+--- /dev/null
++++ b/src/customers/backfill-names.ts
+@@ -0,0 +1,50 @@
++import type { Pool } from '../lib/db.ts';
++
++export interface BackfillOptions {
++  batchSize?: number;
++  /** Pause between batches, to leave room for production traffic and replication. */
++  pauseMs?: number;
++  log?: (msg: string) => void;
++}
++
++// name with outer spaces trimmed and runs of whitespace collapsed, as splitName() does.
++const CLEAN = String.raw`regexp_replace(btrim(c.name), '\s+', ' ', 'g')`;
++
++/**
++ * Fills given_name / family_name from name for rows that don't have them, in keyset batches. Each
++ * batch is its own short statement, so row locks are held only for that batch. Rows that already
++ * have parts (written by the new release) are never touched. Safe to stop and re-run; re-run it after
++ * the deploy has finished to pick up rows the previous release wrote meanwhile.
++ *
++ * Uses the same rule as splitName(): the last word is the family name.
++ */
++export async function backfillNameParts(pool: Pool, opts: BackfillOptions = {}): Promise<number> {
++  const batchSize = opts.batchSize ?? 1000;
++  const pauseMs = opts.pauseMs ?? 0;
++  let lastId = 0;
++  let total = 0;
++  for (;;) {
++    const { rows } = await pool.query<{ maxId: number | null; updated: number }>(
++      `WITH batch AS (
++         SELECT id FROM customers WHERE id > $1 ORDER BY id LIMIT $2
++       ), done AS (
++         -- Computed from c.name (the row as locked), not from the batch snapshot, so a concurrent
++         -- rename by the previous release can't leave parts that disagree with name.
++         UPDATE customers c
++            SET given_name  = CASE WHEN ${CLEAN} ~ ' ' THEN regexp_replace(${CLEAN}, ' [^ ]+$', '') ELSE ${CLEAN} END,
++                family_name = CASE WHEN ${CLEAN} ~ ' ' THEN substring(${CLEAN} from '[^ ]+$') END
++           FROM batch b
++          WHERE c.id = b.id AND c.given_name IS NULL
++          RETURNING c.id
++       )
++       SELECT (SELECT max(id) FROM batch) AS "maxId", (SELECT count(*)::int FROM done) AS updated`,
++      [lastId, batchSize],
++    );
++    const { maxId, updated } = rows[0]!;
++    if (maxId === null) return total;
++    total += updated;
++    lastId = maxId;
++    opts.log?.(`backfilled up to id ${maxId} (${total} rows)`);
++    if (pauseMs > 0) await new Promise((r) => setTimeout(r, pauseMs));
++  }
++}
+diff --git a/src/customers/repo.ts b/src/customers/repo.ts
+index ee163c1..6180d81 100644
+--- a/src/customers/repo.ts
++++ b/src/customers/repo.ts
+@@ -4,18 +4,73 @@ export interface Customer {
+   id: number;
+   tenantId: string;
+   email: string;
++  /** Full name as displayed. Kept in step with the parts below. */
+   name: string;
++  givenName: string;
++  /** Null for people with a single name. */
++  familyName: string | null;
+ }
+ 
+-const COLS = 'id, tenant_id AS "tenantId", email, name';
++/**
++ * Splits a display name for rows written before the name parts existed: the last word is the family
++ * name. This is a best guess (it is wrong for names written family-name first, and some people have
++ * no family name); customers can correct it in their profile.
++ */
++export function splitName(name: string): { givenName: string; familyName: string | null } {
++  const trimmed = name.trim().replace(/\s+/g, ' ');
++  const i = trimmed.lastIndexOf(' ');
++  return i < 0 ? { givenName: trimmed, familyName: null } : { givenName: trimmed.slice(0, i), familyName: trimmed.slice(i + 1) };
++}
++
++export function joinName(givenName: string, familyName: string | null): string {
++  return familyName ? `${givenName} ${familyName}` : givenName;
++}
++
++interface CustomerRow {
++  id: number;
++  tenantId: string;
++  email: string;
++  name: string;
++  givenName: string | null;
++  familyName: string | null;
++}
++
++// Rows the backfill hasn't reached yet (or written by the previous release) have no parts: derive them.
++function toCustomer(r: CustomerRow): Customer {
++  if (r.givenName === null) return { ...r, ...splitName(r.name) };
++  return r as Customer;
++}
++
++const COLS = 'id, tenant_id AS "tenantId", email, name, given_name AS "givenName", family_name AS "familyName"';
++
++export async function createCustomer(db: Queryable, tenantId: string, input: { email: string; givenName: string; familyName?: string | null }): Promise<Customer> {
++  const givenName = input.givenName.trim();
++  const familyName = input.familyName?.trim() || null;
++  const { rows } = await db.query<CustomerRow>(
++    `INSERT INTO customers (tenant_id, email, name, given_name, family_name) VALUES ($1, $2, $3, $4, $5) RETURNING ${COLS}`,
++    [tenantId, input.email, joinName(givenName, familyName), givenName, familyName],
++  );
++  return toCustomer(rows[0]!);
++}
++
++/** Writes both the parts and `name`, so the previous release (which reads `name`) stays correct. */
++export async function updateCustomerName(db: Queryable, tenantId: string, id: number, givenName: string, familyName: string | null): Promise<Customer | null> {
++  const g = givenName.trim();
++  const f = familyName?.trim() || null;
++  const { rows } = await db.query<CustomerRow>(
++    `UPDATE customers SET name = $3, given_name = $4, family_name = $5 WHERE tenant_id = $1 AND id = $2 RETURNING ${COLS}`,
++    [tenantId, id, joinName(g, f), g, f],
++  );
++  return rows[0] ? toCustomer(rows[0]) : null;
++}
+ 
+ export async function getCustomer(db: Queryable, tenantId: string, id: number): Promise<Customer | null> {
+-  const { rows } = await db.query<Customer>(`SELECT ${COLS} FROM customers WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+-  return rows[0] ?? null;
++  const { rows } = await db.query<CustomerRow>(`SELECT ${COLS} FROM customers WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
++  return rows[0] ? toCustomer(rows[0]) : null;
+ }
+ 
+ export async function getCustomersByIds(db: Queryable, tenantId: string, ids: number[]): Promise<Map<number, Customer>> {
+   if (ids.length === 0) return new Map();
+-  const { rows } = await db.query<Customer>(`SELECT ${COLS} FROM customers WHERE tenant_id = $1 AND id = ANY($2::bigint[])`, [tenantId, ids]);
+-  return new Map(rows.map((c) => [c.id, c]));
++  const { rows } = await db.query<CustomerRow>(`SELECT ${COLS} FROM customers WHERE tenant_id = $1 AND id = ANY($2::bigint[])`, [tenantId, ids]);
++  return new Map(rows.map((r) => [r.id, toCustomer(r)]));
+ }
+diff --git a/test/customer-names.test.ts b/test/customer-names.test.ts
+new file mode 100644
+index 0000000..7d19c40
+--- /dev/null
++++ b/test/customer-names.test.ts
+@@ -0,0 +1,51 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { backfillNameParts } from '../src/customers/backfill-names.ts';
++import { createCustomer, getCustomer, splitName, updateCustomerName } from '../src/customers/repo.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { createTenant } from './helpers/fixtures.ts';
++
++let db: TestDb;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  await createTenant(db.pool, 'acme');
++});
++
++afterAll(async () => {
++  await db.close();
++});
++
++describe('splitName', () => {
++  it('takes the last word as the family name', () => {
++    expect(splitName('Ada Lovelace')).toEqual({ givenName: 'Ada', familyName: 'Lovelace' });
++    expect(splitName('  Mary  Jane   Watson ')).toEqual({ givenName: 'Mary Jane', familyName: 'Watson' });
++    expect(splitName('Cher')).toEqual({ givenName: 'Cher', familyName: null });
++  });
++});
++
++describe('customer names', () => {
++  it('writes parts and name together', async () => {
++    const c = await createCustomer(db.pool, 'acme', { email: 'ada@example.com', givenName: 'Ada', familyName: 'Lovelace' });
++    expect(c).toMatchObject({ name: 'Ada Lovelace', givenName: 'Ada', familyName: 'Lovelace' });
++    const u = await updateCustomerName(db.pool, 'acme', c.id, 'Augusta Ada', 'King');
++    expect(u).toMatchObject({ name: 'Augusta Ada King', givenName: 'Augusta Ada', familyName: 'King' });
++  });
++
++  it('derives parts for rows that predate them', async () => {
++    const { rows } = await db.pool.query("INSERT INTO customers (tenant_id, email, name) VALUES ('acme', 'grace@example.com', 'Grace Brewster Hopper') RETURNING id");
++    expect(await getCustomer(db.pool, 'acme', rows[0].id)).toMatchObject({ givenName: 'Grace Brewster', familyName: 'Hopper' });
++  });
++
++  it('backfills old rows and leaves new ones alone', async () => {
++    const { rows } = await db.pool.query(
++      `INSERT INTO customers (tenant_id, email, name) SELECT 'acme', 'u' || i || '@example.com', 'User ' || i || ' Example' FROM generate_series(1, 2500) i RETURNING id`,
++    );
++    const kept = await createCustomer(db.pool, 'acme', { email: 'kept@example.com', givenName: 'Van', familyName: 'der Berg' });
++    const n = await backfillNameParts(db.pool, { batchSize: 1000 });
++    expect(n).toBeGreaterThanOrEqual(2500);
++    const sample = await db.pool.query('SELECT given_name, family_name FROM customers WHERE id = $1', [rows[10].id]);
++    expect(sample.rows[0]).toEqual({ given_name: 'User 11', family_name: 'Example' });
++    expect(await getCustomer(db.pool, 'acme', kept.id)).toMatchObject({ givenName: 'Van', familyName: 'der Berg' });
++    expect(await backfillNameParts(db.pool, { batchSize: 1000 })).toBe(0);
++  });
++});

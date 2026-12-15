@@ -1,0 +1,29 @@
+diff --git a/src/catalog/pricing.ts b/src/catalog/pricing.ts
+index 4bb1e32..677544b 100644
+--- a/src/catalog/pricing.ts
++++ b/src/catalog/pricing.ts
+@@ -4,7 +4,9 @@ import { cached, cacheKey } from '../lib/cache.ts';
+ import { currentTenant } from '../lib/context.ts';
+ 
+ const PRICE_TTL_SECONDS = 300;
+-const priceKey = (sku: string, currency: string) => `${sku}:${currency}`;
++// The tenant is not an argument of getPrice (it comes from the request context), so it has to be
++// put into the key explicitly. Without it, tenants that share a SKU would share a cached price.
++const priceKey = (tenantId: string, sku: string, currency: string) => `${tenantId}:${sku}:${currency}`;
+ 
+ /** Current list price for a SKU in the current tenant, in minor units. */
+ export async function getPrice(db: Queryable, sku: string, currency: string): Promise<number | null> {
+@@ -33,11 +35,11 @@ export function createPriceReader(redis: Redis): (db: Queryable, sku: string, cu
+   return cached(redis, {
+     name: 'price',
+     ttlSeconds: PRICE_TTL_SECONDS,
+-    key: (_db: Queryable, sku: string, currency: string) => priceKey(sku, currency),
++    key: (_db: Queryable, sku: string, currency: string) => priceKey(currentTenant(), sku, currency),
+     fn: getPrice,
+   });
+ }
+ 
+ export async function invalidatePrice(redis: Redis, sku: string, currency: string): Promise<void> {
+-  await redis.del(cacheKey('price', priceKey(sku, currency)));
++  await redis.del(cacheKey('price', priceKey(currentTenant(), sku, currency)));
+ }

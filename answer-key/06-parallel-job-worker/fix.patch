@@ -1,0 +1,29 @@
+diff --git a/src/jobs/worker.ts b/src/jobs/worker.ts
+index 91d7ff5..c799788 100644
+--- a/src/jobs/worker.ts
++++ b/src/jobs/worker.ts
+@@ -8,8 +8,8 @@ export interface WorkerDeps {
+   redis: Redis;
+   log?: (msg: string, extra?: unknown) => void;
+   /**
+-   * Max jobs in flight per worker process. Defaults to the pool size, so we use every
+-   * connection we have and never queue on the pool.
++   * Max jobs in flight per worker process. Capped at half the pool size, because every job
++   * needs two connections at once (its transaction and the audit write).
+    */
+   concurrency?: number;
+ }
+@@ -32,7 +32,12 @@ function orderingKey(job: Job): string {
+  */
+ export async function processBatch(deps: WorkerDeps, jobs: Job[]): Promise<BatchResult> {
+   const result: BatchResult = { ok: 0, failed: [] };
+-  const limit = Math.max(1, deps.concurrency ?? deps.pool.options.max ?? 10);
++  // A job holds a transaction client and, while holding it, audit() takes a second connection
++  // from the same pool. With N jobs in flight we need up to 2N connections; if N reaches the pool
++  // size every job can hold one connection and wait forever for another. Cap in-flight jobs at
++  // half the pool so each one can always get its second connection.
++  const poolMax = deps.pool.options.max ?? 10;
++  const limit = Math.max(1, Math.min(deps.concurrency ?? Infinity, Math.floor(poolMax / 2)));
+ 
+   const groups = new Map<string, Job[]>();
+   for (const job of jobs) {

@@ -1,0 +1,12 @@
+[project]
+name = "fxjobs"
+version = "0.6.0"
+description = "Finance data jobs for shopcore: FX conversion and revenue rollups"
+requires-python = ">=3.11"
+dependencies = ["pandas>=2.2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

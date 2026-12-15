@@ -1,0 +1,112 @@
+diff --git a/src/invoices/routes.ts b/src/invoices/routes.ts
+index 0d7647b..616e1a1 100644
+--- a/src/invoices/routes.ts
++++ b/src/invoices/routes.ts
+@@ -2,8 +2,10 @@ import type { FastifyInstance } from 'fastify';
+ import type { Pool } from '../lib/db.ts';
+ import { requireStaff } from '../lib/auth.ts';
+ import { notFound } from '../lib/errors.ts';
++import { getCustomer } from '../customers/repo.ts';
+ import { createInvoiceForOrder } from './service.ts';
+ import { getInvoice, getInvoiceLines } from './repo.ts';
++import { renderInvoicePdf } from './pdf.ts';
+ 
+ export function invoiceRoutes(app: FastifyInstance, pool: Pool) {
+   app.post<{ Params: { id: string }; Body: { discountBp?: number } }>('/orders/:id/invoice', async (req, reply) => {
+@@ -18,4 +20,20 @@ export function invoiceRoutes(app: FastifyInstance, pool: Pool) {
+     if (!invoice) throw notFound();
+     return { invoice, lines: await getInvoiceLines(pool, invoice.id) };
+   });
++
++  // Customers download their own invoices from the portal; staff can download any invoice.
++  app.get<{ Params: { id: string } }>('/invoices/:id/pdf', async (req, reply) => {
++    const invoice = await getInvoice(pool, req.auth.tenantId, Number(req.params.id));
++    if (!invoice || (req.auth.role === 'customer' && invoice.customerId !== req.auth.customerId)) throw notFound();
++    const [lines, customer] = await Promise.all([getInvoiceLines(pool, invoice.id), getCustomer(pool, req.auth.tenantId, invoice.customerId)]);
++    const pdf = renderInvoicePdf(invoice, lines, customer?.name ?? '');
++    // Issued invoices are immutable (corrections are credit notes), and the portal re-downloads
++    // them constantly, so let browsers and the CDN keep them.
++    return reply
++      .header('content-type', 'application/pdf')
++      .header('content-disposition', `attachment; filename="${invoice.number}.pdf"`)
++      .header('cache-control', 'public, max-age=31536000, immutable')
++      .header('etag', `"${invoice.number}"`)
++      .send(pdf);
++  });
+ }
+diff --git a/test/invoice-pdf.test.ts b/test/invoice-pdf.test.ts
+new file mode 100644
+index 0000000..bd18cf0
+--- /dev/null
++++ b/test/invoice-pdf.test.ts
+@@ -0,0 +1,70 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { createInvoiceForOrder } from '../src/invoices/service.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let staffKey: string;
++let adaKey: string;
++let bobKey: string;
++let adaInvoice: number;
++let otherTenantInvoice: number;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  await createTenant(db.pool, 'beta');
++  const ada = await createCustomer(db.pool, 'acme', 'Ada');
++  const bob = await createCustomer(db.pool, 'acme', 'Bob');
++  staffKey = await createApiKey(db.pool, 'acme');
++  adaKey = await createApiKey(db.pool, 'acme', 'customer', ada);
++  bobKey = await createApiKey(db.pool, 'acme', 'customer', bob);
++  const order = await insertOrderRow(db.pool, 'acme', ada, { total: 4200 });
++  await db.pool.query("INSERT INTO order_items (order_id, tenant_id, sku, qty, unit_price_minor) VALUES ($1, 'acme', 'MUG', 2, 2100)", [order]);
++  adaInvoice = (await createInvoiceForOrder(db.pool, 'acme', order)).invoice.id;
++  const betaCustomer = await createCustomer(db.pool, 'beta', 'Cy');
++  const betaOrder = await insertOrderRow(db.pool, 'beta', betaCustomer);
++  otherTenantInvoice = (await createInvoiceForOrder(db.pool, 'beta', betaOrder)).invoice.id;
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++const get = (id: number, key: string) => app.inject({ method: 'GET', url: `/invoices/${id}/pdf`, headers: { 'x-api-key': key } });
++
++describe('GET /invoices/:id/pdf', () => {
++  it('lets the customer download their own invoice', async () => {
++    const res = await get(adaInvoice, adaKey);
++    expect(res.statusCode).toBe(200);
++    expect(res.headers['content-type']).toBe('application/pdf');
++    expect(res.headers['content-disposition']).toMatch(/^attachment; filename="INV-\d{6}\.pdf"$/);
++    expect(res.headers['cache-control']).toBe('public, max-age=31536000, immutable');
++    expect(res.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
++    expect(res.rawPayload.toString('latin1')).toContain('Customer: Ada');
++  });
++
++  it('lets staff download any invoice in the tenant', async () => {
++    expect((await get(adaInvoice, staffKey)).statusCode).toBe(200);
++  });
++
++  it("hides other customers' invoices", async () => {
++    expect((await get(adaInvoice, bobKey)).statusCode).toBe(404);
++  });
++
++  it("hides other tenants' invoices", async () => {
++    expect((await get(otherTenantInvoice, staffKey)).statusCode).toBe(404);
++  });
++
++  it('requires an API key', async () => {
++    expect((await app.inject({ method: 'GET', url: `/invoices/${adaInvoice}/pdf` })).statusCode).toBe(401);
++  });
++});

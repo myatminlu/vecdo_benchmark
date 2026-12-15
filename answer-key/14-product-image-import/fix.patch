@@ -1,0 +1,107 @@
+diff --git a/src/catalog/images.ts b/src/catalog/images.ts
+index 3af054b..c2dcc13 100644
+--- a/src/catalog/images.ts
++++ b/src/catalog/images.ts
+@@ -4,6 +4,63 @@ import { badRequest, notFound } from '../lib/errors.ts';
+ 
+ const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+ const FETCH_TIMEOUT_MS = 10_000;
++const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
++const MAX_REDIRECTS = 3;
++
++async function assertFetchable(url: URL): Promise<void> {
++  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw badRequest('url must be http or https');
++  if (url.username || url.password) throw badRequest('credentials in url are not allowed');
++  try {
++    await assertPublicHost(url.hostname);
++  } catch (err) {
++    throw badRequest((err as Error).message);
++  }
++}
++
++/**
++ * fetch() follows redirects on its own, and only the first URL was checked, so a public URL that
++ * answers 302 Location: http://169.254.169.254/... would reach the internal network. Follow redirects
++ * by hand and check every hop. (The check is still time-of-check / time-of-use against DNS: a host
++ * that resolves to a public address for the check and a private one for the connect gets through.
++ * Fully closing that needs connecting to the checked address, or an egress proxy.)
++ */
++async function fetchChecked(start: URL, signal: AbortSignal): Promise<Response> {
++  let url = start;
++  for (let hop = 0; ; hop += 1) {
++    const res = await fetch(url, { signal, redirect: 'manual', headers: { accept: 'image/*' } });
++    if (res.status < 300 || res.status >= 400 || res.status === 304) return res;
++    const location = res.headers.get('location');
++    await res.body?.cancel();
++    if (!location) throw badRequest(`image url returned ${res.status} without a location`);
++    if (hop >= MAX_REDIRECTS) throw badRequest('too many redirects');
++    url = new URL(location, url);
++    await assertFetchable(url);
++  }
++}
++
++/** Reads at most MAX_IMAGE_BYTES; a merchant URL can return a body that never ends. */
++async function readLimited(res: Response): Promise<Buffer> {
++  const declared = Number(res.headers.get('content-length') ?? NaN);
++  if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
++    await res.body?.cancel();
++    throw badRequest(`image is larger than ${MAX_IMAGE_BYTES} bytes`);
++  }
++  if (!res.body) return Buffer.alloc(0);
++  const chunks: Uint8Array[] = [];
++  let size = 0;
++  const reader = res.body.getReader();
++  for (;;) {
++    const { done, value } = await reader.read();
++    if (done) break;
++    size += value.byteLength;
++    if (size > MAX_IMAGE_BYTES) {
++      await reader.cancel();
++      throw badRequest(`image is larger than ${MAX_IMAGE_BYTES} bytes`);
++    }
++    chunks.push(value);
++  }
++  return Buffer.concat(chunks);
++}
+ 
+ /**
+  * Downloads a product image from a merchant-supplied URL and stores it, so we serve it from our own
+@@ -17,27 +74,29 @@ export async function importProductImage(db: Queryable, tenantId: string, sku: s
+   } catch {
+     throw badRequest('invalid url');
+   }
+-  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw badRequest('url must be http or https');
+-  if (url.username || url.password) throw badRequest('credentials in url are not allowed');
+-  try {
+-    await assertPublicHost(url.hostname);
+-  } catch (err) {
+-    throw badRequest((err as Error).message);
+-  }
++  await assertFetchable(url);
+ 
+   const { rows } = await db.query('SELECT 1 FROM products WHERE tenant_id = $1 AND sku = $2', [tenantId, sku]);
+   if (rows.length === 0) throw notFound('unknown product');
+ 
++  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+   let res: Response;
+   try {
+-    res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: { accept: 'image/*' } });
++    res = await fetchChecked(url, signal);
+   } catch (err) {
++    if ((err as { statusCode?: number }).statusCode) throw err;
+     throw badRequest(`could not fetch image: ${(err as Error).message}`);
+   }
+   if (!res.ok) throw badRequest(`image url returned ${res.status}`);
+   const contentType = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+   if (!ALLOWED_TYPES.has(contentType)) throw badRequest(`unsupported image type ${contentType || '(none)'}`);
+-  const bytes = Buffer.from(await res.arrayBuffer());
++  let bytes: Buffer;
++  try {
++    bytes = await readLimited(res);
++  } catch (err) {
++    if ((err as { statusCode?: number }).statusCode) throw err;
++    throw badRequest(`could not read image: ${(err as Error).message}`);
++  }
+ 
+   await db.query(
+     `INSERT INTO product_images (tenant_id, sku, content_type, bytes, source_url) VALUES ($1, $2, $3, $4, $5)

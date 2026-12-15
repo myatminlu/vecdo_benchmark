@@ -1,0 +1,80 @@
+diff --git a/src/payments/process.ts b/src/payments/process.ts
+index 926dcb3..b7065d1 100644
+--- a/src/payments/process.ts
++++ b/src/payments/process.ts
+@@ -11,53 +11,51 @@ const PAYMENT_STATUS: Record<PaymentEvent['type'], string> = {
+   'payment.failed': 'failed',
+ };
+ 
+-const ORDER_STATUS: Record<PaymentEvent['type'], string | null> = {
+-  'payment.succeeded': 'paid',
+-  'payment.refunded': 'refunded',
+-  'payment.failed': null, // the customer can retry the payment; keep the order pending
+-};
++// Statuses only move forward. The provider does not guarantee delivery order, so an older
++// `failed` must not overwrite `succeeded`, and `succeeded` must not overwrite `refunded`.
++const RANK_SQL = (col: string) => `CASE ${col} WHEN 'failed' THEN 0 WHEN 'succeeded' THEN 1 WHEN 'refunded' THEN 2 ELSE -1 END`;
+ 
+-async function alreadyProcessed(pool: Pool, eventId: string): Promise<boolean> {
+-  const { rowCount } = await pool.query('SELECT 1 FROM processed_payment_events WHERE event_id = $1', [eventId]);
+-  return (rowCount ?? 0) > 0;
+-}
++const ORDER_STATUS_FOR_PAYMENT: Record<string, string | null> = { succeeded: 'paid', refunded: 'refunded', failed: null };
+ 
+ async function apply(client: PoolClient, event: PaymentEvent): Promise<void> {
+   const { payment_ref, tenant_id, order_id, amount_minor } = event.data;
+-  const status = PAYMENT_STATUS[event.type];
+-
+-  await client.query(
++  const { rows } = await client.query<{ status: string }>(
+     `INSERT INTO payments (tenant_id, order_id, provider_ref, status, amount_minor) VALUES ($1, $2, $3, $4, $5)
+-     ON CONFLICT (provider_ref) DO UPDATE SET status = EXCLUDED.status, updated_at = now()`,
+-    [tenant_id, order_id, payment_ref, status, amount_minor],
++     ON CONFLICT (provider_ref) DO UPDATE
++       SET status = CASE WHEN ${RANK_SQL('EXCLUDED.status')} > ${RANK_SQL('payments.status')} THEN EXCLUDED.status ELSE payments.status END,
++           updated_at = now()
++     RETURNING status`,
++    [tenant_id, order_id, payment_ref, PAYMENT_STATUS[event.type], amount_minor],
+   );
+ 
++  // Each distinct event is a real money movement, whatever order it arrives in.
+   if (event.type === 'payment.succeeded') {
+     await client.query(`INSERT INTO ledger_entries (tenant_id, order_id, kind, amount_minor) VALUES ($1, $2, 'charge', $3)`, [tenant_id, order_id, amount_minor]);
+   } else if (event.type === 'payment.refunded') {
+     await client.query(`INSERT INTO ledger_entries (tenant_id, order_id, kind, amount_minor) VALUES ($1, $2, 'refund', $3)`, [tenant_id, order_id, amount_minor]);
+   }
+ 
+-  const orderStatus = ORDER_STATUS[event.type];
++  const orderStatus = ORDER_STATUS_FOR_PAYMENT[rows[0]!.status];
+   if (orderStatus) await setOrderStatus(client, tenant_id, order_id, orderStatus);
+ }
+ 
+ /**
+- * Applies a verified provider event exactly once. The provider retries on any non-2xx,
+- * so a repeated event id is acknowledged without being applied again.
++ * Applies a verified provider event exactly once. The event id is claimed inside the same
++ * transaction as its effects: a concurrent delivery of the same event blocks on the primary
++ * key until the first one commits, then sees the conflict and is reported as a duplicate.
+  */
+ export async function processPaymentEvent(pool: Pool, event: PaymentEvent): Promise<ProcessResult> {
+   if (!(event.type in PAYMENT_STATUS)) return 'ignored';
+-  if (await alreadyProcessed(pool, event.id)) return 'duplicate';
+ 
+-  await withTransaction(pool, async (client) => {
++  return withTransaction(pool, async (client) => {
++    const claimed = await client.query(
++      'INSERT INTO processed_payment_events (event_id, event_type) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING RETURNING event_id',
++      [event.id, event.type],
++    );
++    if (claimed.rowCount === 0) return 'duplicate';
+     const { rowCount } = await client.query('SELECT 1 FROM orders WHERE tenant_id = $1 AND id = $2', [event.data.tenant_id, event.data.order_id]);
+     if (!rowCount) throw new Error(`order ${event.data.order_id} not found for tenant ${event.data.tenant_id}`);
+     await apply(client, event);
+-    await client.query('INSERT INTO processed_payment_events (event_id, event_type) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING', [
+-      event.id,
+-      event.type,
+-    ]);
++    return 'applied';
+   });
+-  return 'applied';
+ }

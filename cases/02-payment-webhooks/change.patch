@@ -1,0 +1,192 @@
+diff --git a/db/migrations/003_payment_events.sql b/db/migrations/003_payment_events.sql
+new file mode 100644
+index 0000000..85dcbc8
+--- /dev/null
++++ b/db/migrations/003_payment_events.sql
+@@ -0,0 +1,6 @@
++-- Webhook events we have already applied, so provider retries are not applied twice.
++CREATE TABLE processed_payment_events (
++  event_id     text PRIMARY KEY,
++  event_type   text NOT NULL,
++  processed_at timestamptz NOT NULL DEFAULT now()
++);
+diff --git a/src/payments/process.ts b/src/payments/process.ts
+new file mode 100644
+index 0000000..926dcb3
+--- /dev/null
++++ b/src/payments/process.ts
+@@ -0,0 +1,63 @@
++import type { Pool, PoolClient } from '../lib/db.ts';
++import { withTransaction } from '../lib/db.ts';
++import { setOrderStatus } from '../orders/repo.ts';
++import type { PaymentEvent } from './types.ts';
++
++export type ProcessResult = 'applied' | 'duplicate' | 'ignored';
++
++const PAYMENT_STATUS: Record<PaymentEvent['type'], string> = {
++  'payment.succeeded': 'succeeded',
++  'payment.refunded': 'refunded',
++  'payment.failed': 'failed',
++};
++
++const ORDER_STATUS: Record<PaymentEvent['type'], string | null> = {
++  'payment.succeeded': 'paid',
++  'payment.refunded': 'refunded',
++  'payment.failed': null, // the customer can retry the payment; keep the order pending
++};
++
++async function alreadyProcessed(pool: Pool, eventId: string): Promise<boolean> {
++  const { rowCount } = await pool.query('SELECT 1 FROM processed_payment_events WHERE event_id = $1', [eventId]);
++  return (rowCount ?? 0) > 0;
++}
++
++async function apply(client: PoolClient, event: PaymentEvent): Promise<void> {
++  const { payment_ref, tenant_id, order_id, amount_minor } = event.data;
++  const status = PAYMENT_STATUS[event.type];
++
++  await client.query(
++    `INSERT INTO payments (tenant_id, order_id, provider_ref, status, amount_minor) VALUES ($1, $2, $3, $4, $5)
++     ON CONFLICT (provider_ref) DO UPDATE SET status = EXCLUDED.status, updated_at = now()`,
++    [tenant_id, order_id, payment_ref, status, amount_minor],
++  );
++
++  if (event.type === 'payment.succeeded') {
++    await client.query(`INSERT INTO ledger_entries (tenant_id, order_id, kind, amount_minor) VALUES ($1, $2, 'charge', $3)`, [tenant_id, order_id, amount_minor]);
++  } else if (event.type === 'payment.refunded') {
++    await client.query(`INSERT INTO ledger_entries (tenant_id, order_id, kind, amount_minor) VALUES ($1, $2, 'refund', $3)`, [tenant_id, order_id, amount_minor]);
++  }
++
++  const orderStatus = ORDER_STATUS[event.type];
++  if (orderStatus) await setOrderStatus(client, tenant_id, order_id, orderStatus);
++}
++
++/**
++ * Applies a verified provider event exactly once. The provider retries on any non-2xx,
++ * so a repeated event id is acknowledged without being applied again.
++ */
++export async function processPaymentEvent(pool: Pool, event: PaymentEvent): Promise<ProcessResult> {
++  if (!(event.type in PAYMENT_STATUS)) return 'ignored';
++  if (await alreadyProcessed(pool, event.id)) return 'duplicate';
++
++  await withTransaction(pool, async (client) => {
++    const { rowCount } = await client.query('SELECT 1 FROM orders WHERE tenant_id = $1 AND id = $2', [event.data.tenant_id, event.data.order_id]);
++    if (!rowCount) throw new Error(`order ${event.data.order_id} not found for tenant ${event.data.tenant_id}`);
++    await apply(client, event);
++    await client.query('INSERT INTO processed_payment_events (event_id, event_type) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING', [
++      event.id,
++      event.type,
++    ]);
++  });
++  return 'applied';
++}
+diff --git a/src/payments/routes.ts b/src/payments/routes.ts
+index 2653fad..0739a8d 100644
+--- a/src/payments/routes.ts
++++ b/src/payments/routes.ts
+@@ -3,6 +3,7 @@ import type { Pool } from '../lib/db.ts';
+ import { HttpError } from '../lib/errors.ts';
+ import { verifySignature } from './signature.ts';
+ import type { PaymentEvent } from './types.ts';
++import { processPaymentEvent } from './process.ts';
+ 
+ export interface PaymentDeps {
+   pool: Pool;
+@@ -20,9 +21,9 @@ export function paymentRoutes(app: FastifyInstance, deps: PaymentDeps) {
+         throw new HttpError(400, 'bad signature', 'bad_signature');
+       }
+       const event = JSON.parse(raw) as PaymentEvent;
+-      // Processing is not wired up yet; finance reconciles payments from the provider dashboard.
+-      req.log.info({ eventId: event.id, type: event.type }, 'payment webhook received');
+-      return reply.code(200).send({ received: true });
++      const result = await processPaymentEvent(deps.pool, event);
++      req.log.info({ eventId: event.id, type: event.type, result }, 'payment webhook processed');
++      return reply.code(200).send({ received: true, result });
+     });
+   });
+ }
+diff --git a/test/payment-events.test.ts b/test/payment-events.test.ts
+new file mode 100644
+index 0000000..3e3d852
+--- /dev/null
++++ b/test/payment-events.test.ts
+@@ -0,0 +1,80 @@
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { signPayload } from '../src/payments/signature.ts';
++import type { PaymentEvent } from '../src/payments/types.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++const SECRET = 'whsec_test';
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let customerId: number;
++let orderId: number;
++let n = 0;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: SECRET } });
++  await createTenant(db.pool, 'acme');
++  customerId = await createCustomer(db.pool, 'acme');
++});
++
++beforeEach(async () => {
++  orderId = await insertOrderRow(db.pool, 'acme', customerId, { total: 4200 });
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++function event(type: PaymentEvent['type'], over: Partial<PaymentEvent> = {}): PaymentEvent {
++  n += 1;
++  return { id: `evt_${n}`, type, created: 1_765_000_000 + n, data: { payment_ref: `pay_${orderId}`, tenant_id: 'acme', order_id: orderId, amount_minor: 4200 }, ...over };
++}
++
++function send(e: PaymentEvent) {
++  const body = JSON.stringify(e);
++  return app.inject({ method: 'POST', url: '/webhooks/payments', headers: { 'content-type': 'application/json', 'payflow-signature': signPayload(SECRET, body) }, payload: body });
++}
++
++const ledger = async () => (await db.pool.query('SELECT kind, amount_minor FROM ledger_entries WHERE order_id = $1 ORDER BY id', [orderId])).rows;
++const orderStatus = async () => (await db.pool.query('SELECT status FROM orders WHERE id = $1', [orderId])).rows[0].status;
++
++describe('payment webhooks', () => {
++  it('marks the order paid and records the charge', async () => {
++    const res = await send(event('payment.succeeded'));
++    expect(res.json()).toEqual({ received: true, result: 'applied' });
++    expect(await orderStatus()).toBe('paid');
++    expect(await ledger()).toEqual([{ kind: 'charge', amount_minor: 4200 }]);
++  });
++
++  it('acknowledges a redelivered event without applying it twice', async () => {
++    const e = event('payment.succeeded');
++    await send(e);
++    const again = await send(e);
++    expect(again.statusCode).toBe(200);
++    expect(again.json().result).toBe('duplicate');
++    expect(await ledger()).toHaveLength(1);
++  });
++
++  it('records refunds', async () => {
++    await send(event('payment.succeeded'));
++    await send(event('payment.refunded'));
++    expect(await orderStatus()).toBe('refunded');
++    expect(await ledger()).toEqual([
++      { kind: 'charge', amount_minor: 4200 },
++      { kind: 'refund', amount_minor: 4200 },
++    ]);
++  });
++
++  it('keeps the order pending when a payment fails', async () => {
++    await send(event('payment.failed'));
++    expect(await orderStatus()).toBe('pending');
++    expect(await ledger()).toEqual([]);
++  });
++});

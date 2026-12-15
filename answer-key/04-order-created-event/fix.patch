@@ -1,0 +1,139 @@
+diff --git a/db/migrations/003_outbox.sql b/db/migrations/003_outbox.sql
+new file mode 100644
+index 0000000..7add38f
+--- /dev/null
++++ b/db/migrations/003_outbox.sql
+@@ -0,0 +1,11 @@
++-- Transactional outbox: events are written in the same transaction as the change they describe
++-- and published to Redis after commit (immediately, and by the relay for anything left behind).
++CREATE TABLE outbox (
++  id           bigserial PRIMARY KEY,
++  tenant_id    text NOT NULL,
++  type         text NOT NULL,
++  payload      jsonb NOT NULL,
++  created_at   timestamptz NOT NULL DEFAULT now(),
++  published_at timestamptz
++);
++CREATE INDEX outbox_unpublished_idx ON outbox (id) WHERE published_at IS NULL;
+diff --git a/src/lib/outbox.ts b/src/lib/outbox.ts
+new file mode 100644
+index 0000000..419e589
+--- /dev/null
++++ b/src/lib/outbox.ts
+@@ -0,0 +1,34 @@
++import type { Pool, Queryable } from './db.ts';
++import { withTransaction } from './db.ts';
++import type { Redis } from './redis.ts';
++import { publishEvent } from './queue.ts';
++
++/** Records an event inside the caller's transaction. */
++export async function addToOutbox(db: Queryable, tenantId: string, type: string, payload: unknown): Promise<number> {
++  const { rows } = await db.query<{ id: number }>('INSERT INTO outbox (tenant_id, type, payload) VALUES ($1, $2, $3) RETURNING id', [
++    tenantId,
++    type,
++    JSON.stringify(payload),
++  ]);
++  return rows[0]!.id;
++}
++
++/**
++ * Publishes unpublished outbox rows (all of them, or only `ids`) and marks them published.
++ * At-least-once: a crash between publish and mark re-publishes on the next run.
++ */
++export async function relayOutbox(pool: Pool, redis: Redis, opts: { ids?: number[]; limit?: number } = {}): Promise<number> {
++  return withTransaction(pool, async (client) => {
++    const { rows } = await client.query<{ id: number; tenant_id: string; type: string; payload: unknown }>(
++      `SELECT id, tenant_id, type, payload FROM outbox
++        WHERE published_at IS NULL AND ($1::bigint[] IS NULL OR id = ANY($1::bigint[]))
++        ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED`,
++      [opts.ids ?? null, opts.limit ?? 100],
++    );
++    for (const row of rows) {
++      await publishEvent(redis, row.type, row.tenant_id, row.payload);
++      await client.query('UPDATE outbox SET published_at = now() WHERE id = $1', [row.id]);
++    }
++    return rows.length;
++  });
++}
+diff --git a/src/orders/service.ts b/src/orders/service.ts
+index 9d8248a..d1f875e 100644
+--- a/src/orders/service.ts
++++ b/src/orders/service.ts
+@@ -1,7 +1,7 @@
+ import type { Pool } from '../lib/db.ts';
+ import { withTransaction } from '../lib/db.ts';
+ import type { Redis } from '../lib/redis.ts';
+-import { publishEvent } from '../lib/queue.ts';
++import { addToOutbox, relayOutbox } from '../lib/outbox.ts';
+ import { badRequest } from '../lib/errors.ts';
+ import { getPrice } from '../catalog/pricing.ts';
+ import { getCustomer } from '../customers/repo.ts';
+@@ -25,7 +25,7 @@ export async function createOrder(deps: OrderDeps, tenantId: string, input: Crea
+   }
+   const currency = input.currency.toUpperCase();
+ 
+-  return withTransaction(deps.pool, async (client) => {
++  const { order, outboxId } = await withTransaction(deps.pool, async (client) => {
+     const customer = await getCustomer(client, tenantId, input.customerId);
+     if (!customer) throw badRequest('unknown customer');
+ 
+@@ -52,15 +52,20 @@ export async function createOrder(deps: OrderDeps, tenantId: string, input: Crea
+       ]);
+     }
+ 
+-    // Publish inside the transaction: if Redis is down the insert is rolled back, so we never
+-    // end up with an order that the search index and the confirmation email never hear about.
+-    await publishEvent(deps.redis, 'order.created', tenantId, {
++    // The event is written to the outbox in the same transaction as the order: it exists if and
++    // only if the order commits. It is published to Redis after commit (below, and by the relay).
++    const outboxId = await addToOutbox(client, tenantId, 'order.created', {
+       orderId: order.id,
+       customerId: customer.id,
+       currency,
+       totalMinor: total,
+       items: priced.map((p) => ({ sku: p.sku, qty: p.qty, unitPriceMinor: p.unit })),
+     });
+-    return order;
++    return { order, outboxId };
+   });
++
++  // Best effort fast path. If Redis is unavailable the order is still created and the outbox relay
++  // publishes the event later; the client must not see an error for a committed order.
++  await relayOutbox(deps.pool, deps.redis, { ids: [outboxId] }).catch(() => undefined);
++  return order;
+ }
+diff --git a/test/order-events.test.ts b/test/order-events.test.ts
+index f38f2d0..ba8a773 100644
+--- a/test/order-events.test.ts
++++ b/test/order-events.test.ts
+@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+ import { createOrder } from '../src/orders/service.ts';
+ import { runWithContext } from '../src/lib/context.ts';
+ import { EVENTS_KEY, takeBatch } from '../src/lib/queue.ts';
++import { relayOutbox } from '../src/lib/outbox.ts';
+ import type { Redis } from '../src/lib/redis.ts';
+ import { setupTestDb, type TestDb } from './helpers/db.ts';
+ import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
+@@ -40,16 +41,17 @@ describe('order.created event', () => {
+     });
+   });
+ 
+-  it('does not keep the order when the event cannot be published', async () => {
++  it('keeps the order and publishes later when Redis is unavailable', async () => {
+     const broken = new Proxy(r.redis, {
+       get(target, prop, recv) {
+         if (prop === 'lpush') return () => Promise.reject(new Error('READONLY You can\'t write against a read only replica'));
+         return Reflect.get(target, prop, recv);
+       },
+     });
+-    const before = (await db.pool.query('SELECT count(*)::int AS n FROM orders')).rows[0].n;
+-    await expect(create(broken)).rejects.toThrow(/READONLY/);
+-    const after = (await db.pool.query('SELECT count(*)::int AS n FROM orders')).rows[0].n;
+-    expect(after).toBe(before);
++    const order = await create(broken);
++    expect(await takeBatch(r.redis, 10, EVENTS_KEY)).toEqual([]);
++    expect(await relayOutbox(db.pool, r.redis)).toBe(1);
++    const [event] = await takeBatch(r.redis, 10, EVENTS_KEY);
++    expect(event).toMatchObject({ type: 'order.created', payload: { orderId: order.id } });
+   });
+ });

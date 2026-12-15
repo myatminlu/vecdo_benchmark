@@ -1,0 +1,144 @@
+diff --git a/src/app.ts b/src/app.ts
+index 67edb15..ef9a6fa 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -4,6 +4,7 @@ import type { Redis } from './lib/redis.ts';
+ import type { Config } from './lib/config.ts';
+ import { HttpError } from './lib/errors.ts';
+ import { registerAuth } from './lib/auth.ts';
++import { registerRateLimit, type RateLimitOptions } from './lib/rate-limit.ts';
+ import { catalogRoutes } from './catalog/routes.ts';
+ import { orderRoutes } from './orders/routes.ts';
+ import { invoiceRoutes } from './invoices/routes.ts';
+@@ -13,6 +14,8 @@ export interface AppDeps {
+   pool: Pool;
+   redis: Redis;
+   config: Pick<Config, 'paymentWebhookSecret'>;
++  /** Defaults to 600 requests per minute per client. Pass false to disable (tests). */
++  rateLimit?: Partial<RateLimitOptions> | false;
+ }
+ 
+ export function buildApp(deps: AppDeps): FastifyInstance {
+@@ -27,6 +30,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
+   });
+ 
+   app.get('/health', async () => ({ ok: true }));
++  if (deps.rateLimit !== false) registerRateLimit(app, { limit: 600, windowMs: 60_000, ...deps.rateLimit });
+   registerAuth(app, deps.pool);
+   catalogRoutes(app, deps.pool);
+   orderRoutes(app, { pool: deps.pool, redis: deps.redis });
+diff --git a/src/lib/rate-limit.ts b/src/lib/rate-limit.ts
+new file mode 100644
+index 0000000..1b1b74f
+--- /dev/null
++++ b/src/lib/rate-limit.ts
+@@ -0,0 +1,50 @@
++import type { FastifyInstance, FastifyRequest } from 'fastify';
++
++export interface RateLimitOptions {
++  /** Requests allowed per window and client. */
++  limit: number;
++  windowMs: number;
++  /** Paths that are never limited (health checks, provider webhooks). */
++  exempt?: string[];
++  now?: () => number;
++}
++
++interface Bucket {
++  count: number;
++  resetAt: number;
++}
++
++/**
++ * Fixed-window rate limit per client. The client is the API key when one is sent, otherwise the IP,
++ * so a flood of guessed keys is limited per key like any other client. Runs in onRequest, before auth,
++ * so limited requests never reach the database.
++ */
++export function registerRateLimit(app: FastifyInstance, opts: RateLimitOptions): void {
++  const buckets = new Map<string, Bucket>();
++  const now = opts.now ?? Date.now;
++  const exempt = opts.exempt ?? ['/health', '/webhooks/'];
++
++  const clientOf = (req: FastifyRequest): string => {
++    const key = req.headers['x-api-key'];
++    return typeof key === 'string' && key.length > 0 ? `key:${key}` : `ip:${req.ip}`;
++  };
++
++  app.addHook('onRequest', async (req, reply) => {
++    if (exempt.some((p) => req.url.startsWith(p))) return;
++    const id = clientOf(req);
++    const t = now();
++    let b = buckets.get(id);
++    if (!b || b.resetAt <= t) {
++      b = { count: 0, resetAt: t + opts.windowMs };
++      buckets.set(id, b);
++    }
++    b.count += 1;
++    const remaining = Math.max(0, opts.limit - b.count);
++    reply.header('x-ratelimit-limit', String(opts.limit));
++    reply.header('x-ratelimit-remaining', String(remaining));
++    if (b.count > opts.limit) {
++      const retryAfter = Math.ceil((b.resetAt - t) / 1000);
++      return reply.code(429).header('retry-after', String(retryAfter)).send({ error: 'rate_limited', message: 'too many requests' });
++    }
++  });
++}
+diff --git a/test/rate-limit.test.ts b/test/rate-limit.test.ts
+new file mode 100644
+index 0000000..ec2daa0
+--- /dev/null
++++ b/test/rate-limit.test.ts
+@@ -0,0 +1,53 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createTenant } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let key: string;
++let other: string;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  await createTenant(db.pool, 'acme');
++  key = await createApiKey(db.pool, 'acme');
++  other = await createApiKey(db.pool, 'acme');
++});
++
++afterAll(async () => {
++  await r.close();
++  await db.close();
++});
++
++describe('rate limit', () => {
++  it('allows the limit, then answers 429 with Retry-After until the window resets', async () => {
++    let t = 1_000_000;
++    const app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' }, rateLimit: { limit: 5, windowMs: 60_000, now: () => t } });
++    const get = (k = key) => app.inject({ method: 'GET', url: '/orders', headers: { 'x-api-key': k } });
++    for (let i = 0; i < 5; i += 1) expect((await get()).statusCode).toBe(200);
++    const limited = await get();
++    expect(limited.statusCode).toBe(429);
++    expect(limited.headers['retry-after']).toBe('60');
++    expect((await get(other)).statusCode).toBe(200);
++    t += 60_000;
++    expect((await get()).statusCode).toBe(200);
++    await app.close();
++  });
++
++  it('limits requests without a key by IP', async () => {
++    const app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' }, rateLimit: { limit: 3, windowMs: 60_000 } });
++    const codes = [];
++    for (let i = 0; i < 5; i += 1) codes.push((await app.inject({ method: 'GET', url: '/orders' })).statusCode);
++    expect(codes).toEqual([401, 401, 401, 429, 429]);
++    await app.close();
++  });
++
++  it('never limits health checks', async () => {
++    const app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' }, rateLimit: { limit: 1, windowMs: 60_000 } });
++    for (let i = 0; i < 5; i += 1) expect((await app.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
++    await app.close();
++  });
++});

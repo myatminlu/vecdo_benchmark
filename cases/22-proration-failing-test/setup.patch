@@ -1,0 +1,41 @@
+diff --git a/src/billing/proration.ts b/src/billing/proration.ts
+index 692802a..63eea11 100644
+--- a/src/billing/proration.ts
++++ b/src/billing/proration.ts
+@@ -1,3 +1,5 @@
++import { applyRatio } from '../lib/money.ts';
++
+ const DAY_MS = 24 * 3600 * 1000;
+ 
+ export interface ProrationInput {
+@@ -21,5 +23,5 @@ export function unusedCredit(input: ProrationInput): number {
+   if (total <= 0) throw new Error('empty billing period');
+   if (input.changeAt < input.periodStart || input.changeAt > input.periodEnd) throw new Error('change outside period');
+   const unused = wholeDays(input.changeAt, input.periodEnd);
+-  return Math.floor((input.amountMinor * unused) / total);
++  return applyRatio(input.amountMinor, unused, total);
+ }
+diff --git a/src/lib/money.ts b/src/lib/money.ts
+index b440e6f..b588d03 100644
+--- a/src/lib/money.ts
++++ b/src/lib/money.ts
+@@ -11,8 +11,17 @@ export function formatMinor(amountMinor: number, currency: string): string {
+   return new Intl.NumberFormat('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }).format(value);
+ }
+ 
++/**
++ * amountMinor * numerator / denominator, rounded half away from zero. Use this for every money ratio
++ * (percentages, basis points, prorations) so they all round the same way.
++ */
++export function applyRatio(amountMinor: number, numerator: number, denominator: number): number {
++  if (denominator === 0) throw new Error('ratio with zero denominator');
++  const raw = (amountMinor * numerator) / denominator;
++  return Math.sign(raw) * Math.round(Math.abs(raw));
++}
++
+ /** Applies basis points (1/100 of a percent) to an amount, rounding half away from zero. */
+ export function applyBasisPoints(amountMinor: number, bp: number): number {
+-  const raw = (amountMinor * bp) / 10_000;
+-  return Math.sign(raw) * Math.round(Math.abs(raw));
++  return applyRatio(amountMinor, bp, 10_000);
+ }

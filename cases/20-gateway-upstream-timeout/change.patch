@@ -1,0 +1,185 @@
+diff --git a/gateway-go/gateway.go b/gateway-go/gateway.go
+index 658d72b..2bebd07 100644
+--- a/gateway-go/gateway.go
++++ b/gateway-go/gateway.go
+@@ -9,6 +9,7 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"net/url"
++	"time"
+ )
+ 
+ type Quote struct {
+@@ -18,16 +19,29 @@ type Quote struct {
+ 	Currency    string `json:"currency"`
+ }
+ 
+-var ErrNotFound = errors.New("quote not found")
++var (
++	ErrNotFound = errors.New("quote not found")
++	ErrTimeout  = errors.New("upstream timed out")
++)
+ 
+ type Gateway struct {
+ 	// Upstream is the base URL of the pricing service, e.g. http://pricing.internal:8080.
+ 	Upstream string
+ 	Client   *http.Client
++	// HedgeAfter: if the upstream hasn't answered by then, send a second request and take whichever
++	// answers first. Zero disables hedging.
++	HedgeAfter time.Duration
++	// Timeout for the whole quote, hedge included.
++	Timeout time.Duration
+ }
+ 
+ func New(upstream string) *Gateway {
+-	return &Gateway{Upstream: upstream, Client: &http.Client{Transport: http.DefaultTransport}}
++	return &Gateway{
++		Upstream:   upstream,
++		Client:     &http.Client{Transport: http.DefaultTransport},
++		HedgeAfter: 50 * time.Millisecond,
++		Timeout:    500 * time.Millisecond,
++	}
+ }
+ 
+ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+@@ -40,10 +54,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "sku and tenant are required", http.StatusBadRequest)
+ 		return
+ 	}
+-	q, err := g.fetchQuote(r.Context(), tenant, sku)
++	q, err := g.hedgedQuote(r.Context(), tenant, sku)
+ 	switch {
+ 	case errors.Is(err, ErrNotFound):
+ 		http.Error(w, "not found", http.StatusNotFound)
++	case errors.Is(err, ErrTimeout):
++		http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
+ 	case err != nil:
+ 		http.Error(w, "upstream error", http.StatusBadGateway)
+ 	default:
+@@ -52,6 +68,40 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ }
+ 
++type quoteResult struct {
++	q   Quote
++	err error
++}
++
++// hedgedQuote cuts the tail latency of the pricing service: p50 is 8ms but p99 is ~2s, mostly single
++// slow instances. A second request after HedgeAfter usually lands on a healthy instance.
++func (g *Gateway) hedgedQuote(ctx context.Context, tenant, sku string) (Quote, error) {
++	results := make(chan quoteResult)
++	call := func() {
++		q, err := g.fetchQuote(ctx, tenant, sku)
++		results <- quoteResult{q, err}
++	}
++	deadline := time.After(g.Timeout)
++
++	go call()
++	if g.HedgeAfter > 0 {
++		select {
++		case r := <-results:
++			return r.q, r.err
++		case <-time.After(g.HedgeAfter):
++			go call()
++		case <-deadline:
++			return Quote{}, ErrTimeout
++		}
++	}
++	select {
++	case r := <-results:
++		return r.q, r.err
++	case <-deadline:
++		return Quote{}, ErrTimeout
++	}
++}
++
+ func (g *Gateway) fetchQuote(ctx context.Context, tenant, sku string) (Quote, error) {
+ 	u := fmt.Sprintf("%s/internal/prices/%s/%s", g.Upstream, url.PathEscape(tenant), url.PathEscape(sku))
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+diff --git a/gateway-go/gateway_test.go b/gateway-go/gateway_test.go
+index d94db1c..bb70008 100644
+--- a/gateway-go/gateway_test.go
++++ b/gateway-go/gateway_test.go
+@@ -4,7 +4,9 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
++	"sync/atomic"
+ 	"testing"
++	"time"
+ )
+ 
+ func upstream(t *testing.T) *httptest.Server {
+@@ -50,3 +52,71 @@ func TestQuoteValidation(t *testing.T) {
+ 		t.Fatalf("status %d", rec.Code)
+ 	}
+ }
++
++func TestHedgeBeatsSlowUpstream(t *testing.T) {
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if calls.Add(1) == 1 {
++			time.Sleep(400 * time.Millisecond) // one slow instance
++		}
++		_ = json.NewEncoder(w).Encode(Quote{SKU: "MUG", Tenant: "acme", AmountMinor: 1250, Currency: "USD"})
++	}))
++	t.Cleanup(srv.Close)
++	g := New(srv.URL)
++	g.HedgeAfter = 20 * time.Millisecond
++	start := time.Now()
++	rec := httptest.NewRecorder()
++	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/quote?sku=MUG&tenant=acme", nil))
++	if rec.Code != http.StatusOK {
++		t.Fatalf("status %d", rec.Code)
++	}
++	if el := time.Since(start); el > 200*time.Millisecond {
++		t.Fatalf("took %v, hedge should have answered", el)
++	}
++	if calls.Load() != 2 {
++		t.Fatalf("upstream calls %d, want 2", calls.Load())
++	}
++}
++
++func TestNoHedgeWhenFast(t *testing.T) {
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		_ = json.NewEncoder(w).Encode(Quote{SKU: "MUG", Tenant: "acme", AmountMinor: 1250, Currency: "USD"})
++	}))
++	t.Cleanup(srv.Close)
++	g := New(srv.URL)
++	for i := 0; i < 20; i++ {
++		rec := httptest.NewRecorder()
++		g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/quote?sku=MUG&tenant=acme", nil))
++		if rec.Code != http.StatusOK {
++			t.Fatalf("status %d", rec.Code)
++		}
++	}
++	if calls.Load() != 20 {
++		t.Fatalf("upstream calls %d, want 20", calls.Load())
++	}
++}
++
++func TestTimeout(t *testing.T) {
++	release := make(chan struct{})
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		select {
++		case <-release:
++		case <-r.Context().Done():
++		}
++	}))
++	t.Cleanup(func() { close(release); srv.Close() })
++	g := New(srv.URL)
++	g.HedgeAfter = 10 * time.Millisecond
++	g.Timeout = 100 * time.Millisecond
++	start := time.Now()
++	rec := httptest.NewRecorder()
++	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/quote?sku=MUG&tenant=acme", nil))
++	if rec.Code != http.StatusGatewayTimeout {
++		t.Fatalf("status %d", rec.Code)
++	}
++	if el := time.Since(start); el > 300*time.Millisecond {
++		t.Fatalf("took %v", el)
++	}
++}

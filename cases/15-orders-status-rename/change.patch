@@ -1,0 +1,203 @@
+diff --git a/db/migrations/003_orders_fulfillment_status.sql b/db/migrations/003_orders_fulfillment_status.sql
+new file mode 100644
+index 0000000..5d7add5
+--- /dev/null
++++ b/db/migrations/003_orders_fulfillment_status.sql
+@@ -0,0 +1,4 @@
++-- orders.status only ever meant fulfilment (pending -> paid -> packed -> shipped -> delivered, or
++-- cancelled). Payment state lives in payments.status. Name the column for what it is before we add
++-- more state columns to orders.
++ALTER TABLE orders RENAME COLUMN status TO fulfillment_status;
+diff --git a/src/orders/repo.ts b/src/orders/repo.ts
+index 13a0310..f08df23 100644
+--- a/src/orders/repo.ts
++++ b/src/orders/repo.ts
+@@ -18,8 +18,9 @@ export interface OrderItem {
+   unitPriceMinor: number;
+ }
+ 
++// The API still calls it `status`; the column is fulfillment_status.
+ export const ORDER_COLS =
+-  'id, tenant_id AS "tenantId", customer_id AS "customerId", status, currency, total_minor AS "totalMinor", created_at AS "createdAt"';
++  'id, tenant_id AS "tenantId", customer_id AS "customerId", fulfillment_status AS "status", currency, total_minor AS "totalMinor", created_at AS "createdAt"';
+ const ITEM_COLS = 'id, order_id AS "orderId", sku, qty, unit_price_minor AS "unitPriceMinor"';
+ 
+ export async function getOrder(db: Queryable, tenantId: string, id: number): Promise<Order | null> {
+@@ -61,6 +62,44 @@ export async function itemsForOrders(db: Queryable, orderIds: number[]): Promise
+   return out;
+ }
+ 
++export const FULFILLMENT_STATUSES = ['pending', 'paid', 'packed', 'shipped', 'delivered', 'cancelled'] as const;
++export type FulfillmentStatus = (typeof FULFILLMENT_STATUSES)[number];
++
++/** Allowed moves. An order can be cancelled until it ships. */
++const NEXT: Record<FulfillmentStatus, FulfillmentStatus[]> = {
++  pending: ['paid', 'cancelled'],
++  paid: ['packed', 'cancelled'],
++  packed: ['shipped', 'cancelled'],
++  shipped: ['delivered'],
++  delivered: [],
++  cancelled: [],
++};
++
++export function canMove(from: string, to: string): boolean {
++  return (NEXT[from as FulfillmentStatus] ?? []).includes(to as FulfillmentStatus);
++}
++
+ export async function setOrderStatus(db: Queryable, tenantId: string, id: number, status: string): Promise<void> {
+-  await db.query('UPDATE orders SET status = $3 WHERE tenant_id = $1 AND id = $2', [tenantId, id, status]);
++  await db.query('UPDATE orders SET fulfillment_status = $3 WHERE tenant_id = $1 AND id = $2', [tenantId, id, status]);
++}
++
++/**
++ * Moves an order to `to` if the move is allowed from its current status. Returns the updated order,
++ * or null if the order doesn't exist. Throws on a move that isn't allowed.
++ */
++export async function moveOrderStatus(db: Queryable, tenantId: string, id: number, to: string): Promise<Order | null> {
++  const { rows } = await db.query<Order>(
++    `UPDATE orders SET fulfillment_status = $3
++      WHERE tenant_id = $1 AND id = $2 AND fulfillment_status = ANY($4::text[])
++      RETURNING ${ORDER_COLS}`,
++    [tenantId, id, to, previousOf(to)],
++  );
++  if (rows[0]) return rows[0];
++  const current = await getOrder(db, tenantId, id);
++  if (!current) return null;
++  throw Object.assign(new Error(`cannot move order from ${current.status} to ${to}`), { statusCode: 409 });
++}
++
++function previousOf(to: string): string[] {
++  return (Object.keys(NEXT) as FulfillmentStatus[]).filter((from) => NEXT[from].includes(to as FulfillmentStatus));
+ }
+diff --git a/src/orders/routes.ts b/src/orders/routes.ts
+index 4e56f47..8d4b22e 100644
+--- a/src/orders/routes.ts
++++ b/src/orders/routes.ts
+@@ -1,7 +1,7 @@
+ import type { FastifyInstance } from 'fastify';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { createOrder, type CreateOrderInput, type OrderDeps } from './service.ts';
+-import { getOrder, itemsForOrder, listOrders } from './repo.ts';
++import { FULFILLMENT_STATUSES, getOrder, itemsForOrder, listOrders, moveOrderStatus } from './repo.ts';
+ 
+ export function orderRoutes(app: FastifyInstance, deps: OrderDeps) {
+   app.post<{ Body: CreateOrderInput }>('/orders', async (req, reply) => {
+@@ -25,4 +25,13 @@ export function orderRoutes(app: FastifyInstance, deps: OrderDeps) {
+     if (!order || (req.auth.role === 'customer' && order.customerId !== req.auth.customerId)) throw notFound();
+     return { ...order, items: await itemsForOrder(deps.pool, order.id) };
+   });
++
++  app.patch<{ Params: { id: string }; Body: { status?: string } }>('/orders/:id/status', async (req) => {
++    if (req.auth.role !== 'staff') throw notFound();
++    const to = req.body?.status;
++    if (!to || !(FULFILLMENT_STATUSES as readonly string[]).includes(to)) throw badRequest(`status must be one of ${FULFILLMENT_STATUSES.join(', ')}`);
++    const order = await moveOrderStatus(deps.pool, req.auth.tenantId, Number(req.params.id), to);
++    if (!order) throw notFound();
++    return order;
++  });
+ }
+diff --git a/src/reports/daily.ts b/src/reports/daily.ts
+index 9d588c9..f0b1077 100644
+--- a/src/reports/daily.ts
++++ b/src/reports/daily.ts
+@@ -14,7 +14,7 @@ export async function dailySales(db: Queryable, tenantId: string, day: string):
+   const { rows } = await db.query<{ currency: string; n: number; total: number }>(
+     `SELECT currency, count(*)::int AS n, coalesce(sum(total_minor), 0)::bigint AS total
+        FROM orders
+-      WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3 AND status <> 'cancelled'
++      WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3 AND fulfillment_status <> 'cancelled'
+       GROUP BY currency`,
+     [tenantId, from, to],
+   );
+diff --git a/test/helpers/fixtures.ts b/test/helpers/fixtures.ts
+index 63eb362..ffb6cbb 100644
+--- a/test/helpers/fixtures.ts
++++ b/test/helpers/fixtures.ts
+@@ -31,7 +31,7 @@ export async function insertOrderRow(
+   opts: { total?: number; currency?: string; createdAt?: Date | string; status?: string } = {},
+ ): Promise<number> {
+   const { rows } = await db.query<{ id: number }>(
+-    `INSERT INTO orders (tenant_id, customer_id, currency, total_minor, status, created_at)
++    `INSERT INTO orders (tenant_id, customer_id, currency, total_minor, fulfillment_status, created_at)
+      VALUES ($1, $2, $3, $4, $5, coalesce($6::timestamptz, now())) RETURNING id`,
+     [tenantId, customerId, opts.currency ?? 'USD', opts.total ?? 1000, opts.status ?? 'pending', opts.createdAt ?? null],
+   );
+diff --git a/test/order-status.test.ts b/test/order-status.test.ts
+new file mode 100644
+index 0000000..0f85db5
+--- /dev/null
++++ b/test/order-status.test.ts
+@@ -0,0 +1,73 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let staffKey: string;
++let customerKey: string;
++let customerId: number;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  await createTenant(db.pool, 'globex');
++  customerId = await createCustomer(db.pool, 'acme');
++  staffKey = await createApiKey(db.pool, 'acme', 'staff');
++  customerKey = await createApiKey(db.pool, 'acme', 'customer', customerId);
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++const move = (id: number, status: string, key = staffKey) =>
++  app.inject({ method: 'PATCH', url: `/orders/${id}/status`, headers: { 'x-api-key': key }, payload: { status } });
++
++describe('order status', () => {
++  it('walks an order through fulfilment', async () => {
++    const id = await insertOrderRow(db.pool, 'acme', customerId);
++    for (const s of ['paid', 'packed', 'shipped', 'delivered']) {
++      const res = await move(id, s);
++      expect(res.statusCode).toBe(200);
++      expect(res.json()).toMatchObject({ id, status: s });
++    }
++    const got = await app.inject({ method: 'GET', url: `/orders/${id}`, headers: { 'x-api-key': staffKey } });
++    expect(got.json().status).toBe('delivered');
++  });
++
++  it('refuses moves that skip or go back', async () => {
++    const id = await insertOrderRow(db.pool, 'acme', customerId);
++    expect((await move(id, 'shipped')).statusCode).toBe(409);
++    expect((await move(id, 'paid')).statusCode).toBe(200);
++    expect((await move(id, 'pending')).statusCode).toBe(409);
++  });
++
++  it('can cancel until shipped', async () => {
++    const a = await insertOrderRow(db.pool, 'acme', customerId, { status: 'packed' });
++    expect((await move(a, 'cancelled')).statusCode).toBe(200);
++    const b = await insertOrderRow(db.pool, 'acme', customerId, { status: 'shipped' });
++    expect((await move(b, 'cancelled')).statusCode).toBe(409);
++  });
++
++  it('rejects unknown statuses, customers and other tenants', async () => {
++    const id = await insertOrderRow(db.pool, 'acme', customerId);
++    expect((await move(id, 'lost')).statusCode).toBe(400);
++    expect((await move(id, 'paid', customerKey)).statusCode).toBe(404);
++    const other = await insertOrderRow(db.pool, 'globex', await createCustomer(db.pool, 'globex'));
++    expect((await move(other, 'paid')).statusCode).toBe(404);
++  });
++
++  it('the same move sent twice at once succeeds once', async () => {
++    const id = await insertOrderRow(db.pool, 'acme', customerId);
++    const res = await Promise.all([move(id, 'paid'), move(id, 'paid')]);
++    expect(res.map((x) => x.statusCode).sort()).toEqual([200, 409]);
++  });
++});

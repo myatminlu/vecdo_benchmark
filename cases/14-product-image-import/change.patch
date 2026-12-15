@@ -1,0 +1,196 @@
+diff --git a/db/migrations/003_product_images.sql b/db/migrations/003_product_images.sql
+new file mode 100644
+index 0000000..b36d893
+--- /dev/null
++++ b/db/migrations/003_product_images.sql
+@@ -0,0 +1,9 @@
++CREATE TABLE product_images (
++  tenant_id    text NOT NULL,
++  sku          text NOT NULL,
++  content_type text NOT NULL,
++  bytes        bytea NOT NULL,
++  source_url   text NOT NULL,
++  imported_at  timestamptz NOT NULL DEFAULT now(),
++  PRIMARY KEY (tenant_id, sku)
++);
+diff --git a/src/catalog/images.ts b/src/catalog/images.ts
+new file mode 100644
+index 0000000..3af054b
+--- /dev/null
++++ b/src/catalog/images.ts
+@@ -0,0 +1,58 @@
++import type { Queryable } from '../lib/db.ts';
++import { assertPublicHost } from '../lib/net.ts';
++import { badRequest, notFound } from '../lib/errors.ts';
++
++const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
++const FETCH_TIMEOUT_MS = 10_000;
++
++/**
++ * Downloads a product image from a merchant-supplied URL and stores it, so we serve it from our own
++ * domain. The URL must be http(s) and its host must resolve to public addresses only, so merchants
++ * can't make us fetch from our internal network.
++ */
++export async function importProductImage(db: Queryable, tenantId: string, sku: string, raw: string): Promise<{ contentType: string; size: number }> {
++  let url: URL;
++  try {
++    url = new URL(raw);
++  } catch {
++    throw badRequest('invalid url');
++  }
++  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw badRequest('url must be http or https');
++  if (url.username || url.password) throw badRequest('credentials in url are not allowed');
++  try {
++    await assertPublicHost(url.hostname);
++  } catch (err) {
++    throw badRequest((err as Error).message);
++  }
++
++  const { rows } = await db.query('SELECT 1 FROM products WHERE tenant_id = $1 AND sku = $2', [tenantId, sku]);
++  if (rows.length === 0) throw notFound('unknown product');
++
++  let res: Response;
++  try {
++    res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: { accept: 'image/*' } });
++  } catch (err) {
++    throw badRequest(`could not fetch image: ${(err as Error).message}`);
++  }
++  if (!res.ok) throw badRequest(`image url returned ${res.status}`);
++  const contentType = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
++  if (!ALLOWED_TYPES.has(contentType)) throw badRequest(`unsupported image type ${contentType || '(none)'}`);
++  const bytes = Buffer.from(await res.arrayBuffer());
++
++  await db.query(
++    `INSERT INTO product_images (tenant_id, sku, content_type, bytes, source_url) VALUES ($1, $2, $3, $4, $5)
++     ON CONFLICT (tenant_id, sku) DO UPDATE SET content_type = EXCLUDED.content_type, bytes = EXCLUDED.bytes,
++       source_url = EXCLUDED.source_url, imported_at = now()`,
++    [tenantId, sku, contentType, bytes, url.toString()],
++  );
++  await db.query('UPDATE products SET image_url = $3 WHERE tenant_id = $1 AND sku = $2', [tenantId, sku, `/products/${encodeURIComponent(sku)}/image`]);
++  return { contentType, size: bytes.length };
++}
++
++export async function getProductImage(db: Queryable, tenantId: string, sku: string): Promise<{ contentType: string; bytes: Buffer } | null> {
++  const { rows } = await db.query<{ contentType: string; bytes: Buffer }>(
++    'SELECT content_type AS "contentType", bytes FROM product_images WHERE tenant_id = $1 AND sku = $2',
++    [tenantId, sku],
++  );
++  return rows[0] ?? null;
++}
+diff --git a/src/catalog/routes.ts b/src/catalog/routes.ts
+index 7352631..6a6ba81 100644
+--- a/src/catalog/routes.ts
++++ b/src/catalog/routes.ts
+@@ -4,6 +4,7 @@ import { requireStaff } from '../lib/auth.ts';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { getPrice, setPrice } from './pricing.ts';
+ import { getOnHand, setOnHand } from './stock.ts';
++import { getProductImage, importProductImage } from './images.ts';
+ 
+ export function catalogRoutes(app: FastifyInstance, pool: Pool) {
+   app.get<{ Params: { sku: string }; Querystring: { currency?: string } }>('/products/:sku/price', async (req) => {
+@@ -33,4 +34,16 @@ export function catalogRoutes(app: FastifyInstance, pool: Pool) {
+     await setOnHand(pool, req.auth.tenantId, req.params.sku, req.body.onHand);
+     return { ok: true };
+   });
++
++  app.post<{ Params: { sku: string }; Body: { url: string } }>('/products/:sku/image', async (req) => {
++    requireStaff(req);
++    if (typeof req.body?.url !== 'string') throw badRequest('url required');
++    return importProductImage(pool, req.auth.tenantId, req.params.sku, req.body.url);
++  });
++
++  app.get<{ Params: { sku: string } }>('/products/:sku/image', async (req, reply) => {
++    const img = await getProductImage(pool, req.auth.tenantId, req.params.sku);
++    if (!img) throw notFound();
++    return reply.header('content-type', img.contentType).send(img.bytes);
++  });
+ }
+diff --git a/test/product-image.test.ts b/test/product-image.test.ts
+new file mode 100644
+index 0000000..b027e54
+--- /dev/null
++++ b/test/product-image.test.ts
+@@ -0,0 +1,82 @@
++import { createServer, type Server } from 'node:http';
++import type { AddressInfo } from 'node:net';
++import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createProduct, createTenant } from './helpers/fixtures.ts';
++
++// Treat our local test server as a public CDN; everything else keeps the real checks.
++vi.mock('../src/lib/net.ts', async (importOriginal) => {
++  const real = await importOriginal<typeof import('../src/lib/net.ts')>();
++  return {
++    ...real,
++    assertPublicHost: async (host: string) => {
++      if (host === 'localhost') return;
++      return real.assertPublicHost(host);
++    },
++  };
++});
++
++const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let key: string;
++let cdn: Server;
++let base: string;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  key = await createApiKey(db.pool, 'acme');
++  await createProduct(db.pool, 'acme', 'MUG');
++  cdn = createServer((req, res) => {
++    if (req.url === '/mug.png') return res.writeHead(200, { 'content-type': 'image/png' }).end(PNG);
++    if (req.url === '/page.html') return res.writeHead(200, { 'content-type': 'text/html' }).end('<html></html>');
++    res.writeHead(404).end();
++  });
++  await new Promise<void>((ok) => cdn.listen(0, '127.0.0.1', ok));
++  base = `http://localhost:${(cdn.address() as AddressInfo).port}`;
++});
++
++afterAll(async () => {
++  await app.close();
++  cdn.close();
++  await r.close();
++  await db.close();
++});
++
++const importImage = (url: string) =>
++  app.inject({ method: 'POST', url: '/products/MUG/image', headers: { 'x-api-key': key }, payload: { url } });
++
++describe('product image import', () => {
++  it('downloads, stores and serves the image', async () => {
++    const res = await importImage(`${base}/mug.png`);
++    expect(res.statusCode).toBe(200);
++    expect(res.json()).toEqual({ contentType: 'image/png', size: PNG.length });
++    const img = await app.inject({ method: 'GET', url: '/products/MUG/image', headers: { 'x-api-key': key } });
++    expect(img.headers['content-type']).toBe('image/png');
++    expect(img.rawPayload.equals(PNG)).toBe(true);
++    const { rows } = await db.pool.query("SELECT image_url FROM products WHERE sku = 'MUG'");
++    expect(rows[0].image_url).toBe('/products/MUG/image');
++  });
++
++  it('rejects non-image responses', async () => {
++    expect((await importImage(`${base}/page.html`)).statusCode).toBe(400);
++  });
++
++  it('rejects internal addresses and non-http schemes', async () => {
++    for (const url of ['http://127.0.0.1/x.png', 'http://169.254.169.254/latest/meta-data/', 'http://10.0.0.5/x.png', 'file:///etc/passwd', 'ftp://example.com/x.png']) {
++      expect((await importImage(url)).statusCode, url).toBe(400);
++    }
++  });
++
++  it('404s for an unknown product', async () => {
++    const res = await app.inject({ method: 'POST', url: '/products/NOPE/image', headers: { 'x-api-key': key }, payload: { url: `${base}/mug.png` } });
++    expect(res.statusCode).toBe(404);
++  });
++});

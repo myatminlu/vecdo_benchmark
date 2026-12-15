@@ -1,0 +1,172 @@
+diff --git a/src/shipping/client.ts b/src/shipping/client.ts
+index 272658c..3144326 100644
+--- a/src/shipping/client.ts
++++ b/src/shipping/client.ts
+@@ -25,24 +25,75 @@ export class ShippingError extends Error {
+ export interface ShippingClientOptions {
+   baseUrl: string;
+   apiKey: string;
++  /** Per attempt. */
+   timeoutMs?: number;
++  /** Retries after the first attempt. */
++  retries?: number;
++  /** First backoff; doubles each retry, with full jitter. */
++  baseDelayMs?: number;
++  /** Upper bound for one backoff, including Retry-After. */
++  maxDelayMs?: number;
+   fetch?: typeof fetch;
++  sleep?: (ms: number) => Promise<void>;
++}
++
++/** Statuses that will fail the same way however often we send the request. */
++const PERMANENT = new Set([400, 401, 403]);
++
++function retryAfterMs(res: Response): number | null {
++  const h = res.headers.get('retry-after');
++  if (!h) return null;
++  const secs = Number(h);
++  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
++  const at = Date.parse(h);
++  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
+ }
+ 
+ export class ShippingClient {
+   private readonly fetchImpl: typeof fetch;
++  private readonly sleep: (ms: number) => Promise<void>;
+   constructor(private readonly opts: ShippingClientOptions) {
+     this.fetchImpl = opts.fetch ?? fetch;
++    this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+   }
+ 
++  /**
++   * Creates a shipment. Timeouts, network errors, 429 and 5xx are retried with exponential backoff
++   * and full jitter (Retry-After is honoured). Every request carries an Idempotency-Key, so ShipFast
++   * returns the original shipment instead of buying a second label.
++   */
+   async createShipment(req: ShipmentRequest): Promise<ShipmentResponse> {
+-    const res = await this.fetchImpl(`${this.opts.baseUrl}/shipments`, {
+-      method: 'POST',
+-      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.opts.apiKey}` },
+-      body: JSON.stringify({ reference: `${req.tenantId}:${req.orderId}`, address: req.address, parcels: req.parcels }),
+-      signal: AbortSignal.timeout(this.opts.timeoutMs ?? 10_000),
+-    });
+-    if (!res.ok) throw new ShippingError(res.status, `shipfast ${res.status}: ${await res.text()}`);
+-    return (await res.json()) as ShipmentResponse;
++    const retries = this.opts.retries ?? 4;
++    const base = this.opts.baseDelayMs ?? 200;
++    const max = this.opts.maxDelayMs ?? 10_000;
++    const body = JSON.stringify({ reference: `${req.tenantId}:${req.orderId}`, address: req.address, parcels: req.parcels });
++
++    for (let attempt = 0; ; attempt += 1) {
++      let res: Response | undefined;
++      let error: unknown;
++      try {
++        res = await this.fetchImpl(`${this.opts.baseUrl}/shipments`, {
++          method: 'POST',
++          headers: {
++            'content-type': 'application/json',
++            authorization: `Bearer ${this.opts.apiKey}`,
++            'idempotency-key': crypto.randomUUID(),
++          },
++          body,
++          signal: AbortSignal.timeout(this.opts.timeoutMs ?? 10_000),
++        });
++      } catch (err) {
++        error = err; // timeout or network error
++      }
++
++      if (res?.ok) return (await res.json()) as ShipmentResponse;
++      const lastError = res ? new ShippingError(res.status, `shipfast ${res.status}: ${await res.text()}`) : error;
++      if (res && PERMANENT.has(res.status)) throw lastError;
++      if (attempt >= retries) throw lastError;
++
++      const backoff = Math.random() * Math.min(max, base * 2 ** attempt);
++      const hinted = res ? retryAfterMs(res) : null;
++      await this.sleep(Math.min(max, hinted ?? backoff));
++    }
+   }
+ }
+diff --git a/test/shipping.test.ts b/test/shipping.test.ts
+index b536c0e..513551f 100644
+--- a/test/shipping.test.ts
++++ b/test/shipping.test.ts
+@@ -6,6 +6,8 @@ import { ShippingClient, ShippingError } from '../src/shipping/client.ts';
+ let server: Server;
+ let base: string;
+ const seen: Array<{ headers: Record<string, unknown>; body: unknown }> = [];
++let flaky = 0;
++let flakyStatus = 503;
+ 
+ beforeAll(async () => {
+   server = createServer((req, res) => {
+@@ -14,6 +16,11 @@ beforeAll(async () => {
+     req.on('end', () => {
+       const body = JSON.parse(raw || '{}');
+       seen.push({ headers: req.headers, body });
++      if (flaky > 0) {
++        flaky -= 1;
++        res.writeHead(flakyStatus, flakyStatus === 429 ? { 'retry-after': '0' } : {}).end('try later');
++        return;
++      }
+       if (body.address?.country === 'XX') {
+         res.writeHead(422, { 'content-type': 'application/json' }).end('{"error":"unsupported country"}');
+         return;
+@@ -38,6 +45,57 @@ it('creates a shipment', async () => {
+ });
+ 
+ it('surfaces carrier errors', async () => {
+-  const client = new ShippingClient({ baseUrl: base, apiKey: 'k' });
++  const client = new ShippingClient({ baseUrl: base, apiKey: 'k', baseDelayMs: 1 });
+   await expect(client.createShipment({ tenantId: 'acme', orderId: 8, address: { ...address, country: 'XX' }, parcels: [] })).rejects.toBeInstanceOf(ShippingError);
+ });
++
++it('sends an idempotency key', async () => {
++  const client = new ShippingClient({ baseUrl: base, apiKey: 'k' });
++  await client.createShipment({ tenantId: 'acme', orderId: 9, address, parcels: [{ weightGrams: 500 }] });
++  expect(seen.at(-1)!.headers['idempotency-key']).toMatch(/^[0-9a-f-]{36}$/);
++});
++
++it('retries 5xx and 429 with backoff', async () => {
++  for (const status of [503, 502, 429]) {
++    flaky = 2;
++    flakyStatus = status;
++    const sleeps: number[] = [];
++    const client = new ShippingClient({ baseUrl: base, apiKey: 'k', baseDelayMs: 10, sleep: async (ms) => void sleeps.push(ms) });
++    const before = seen.length;
++    const res = await client.createShipment({ tenantId: 'acme', orderId: 10, address, parcels: [{ weightGrams: 500 }] });
++    expect(res.id).toMatch(/^shp_/);
++    expect(seen.length - before).toBe(3);
++    expect(sleeps).toHaveLength(2);
++  }
++});
++
++it('gives up after the configured retries', async () => {
++  flaky = 10;
++  flakyStatus = 503;
++  const client = new ShippingClient({ baseUrl: base, apiKey: 'k', retries: 2, sleep: async () => {} });
++  const before = seen.length;
++  await expect(client.createShipment({ tenantId: 'acme', orderId: 11, address, parcels: [] })).rejects.toMatchObject({ status: 503 });
++  expect(seen.length - before).toBe(3);
++  flaky = 0;
++});
++
++it('retries timeouts', async () => {
++  let calls = 0;
++  const fakeFetch = (async (url: string, init: RequestInit) => {
++    calls += 1;
++    if (calls === 1) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
++    return fetch(url, init);
++  }) as typeof fetch;
++  const client = new ShippingClient({ baseUrl: base, apiKey: 'k', fetch: fakeFetch, sleep: async () => {} });
++  const res = await client.createShipment({ tenantId: 'acme', orderId: 12, address, parcels: [{ weightGrams: 500 }] });
++  expect(res.id).toMatch(/^shp_/);
++  expect(calls).toBe(2);
++});
++
++it('does not retry bad requests or auth errors', async () => {
++  const fakeFetch = (async () => new Response('{"error":"bad key"}', { status: 401 })) as unknown as typeof fetch;
++  let sleeps = 0;
++  const client = new ShippingClient({ baseUrl: base, apiKey: 'k', fetch: fakeFetch, sleep: async () => void (sleeps += 1) });
++  await expect(client.createShipment({ tenantId: 'acme', orderId: 13, address, parcels: [] })).rejects.toMatchObject({ status: 401 });
++  expect(sleeps).toBe(0);
++});

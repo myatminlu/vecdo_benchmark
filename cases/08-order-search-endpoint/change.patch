@@ -1,0 +1,221 @@
+diff --git a/src/orders/routes.ts b/src/orders/routes.ts
+index 4e56f47..74e9e72 100644
+--- a/src/orders/routes.ts
++++ b/src/orders/routes.ts
+@@ -2,6 +2,33 @@ import type { FastifyInstance } from 'fastify';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { createOrder, type CreateOrderInput, type OrderDeps } from './service.ts';
+ import { getOrder, itemsForOrder, listOrders } from './repo.ts';
++import { ORDER_STATUSES, searchOrders, type SortField } from './search.ts';
++
++interface SearchQuery {
++  q?: string;
++  status?: string;
++  minTotal?: string;
++  maxTotal?: string;
++  from?: string;
++  to?: string;
++  sort?: string;
++  dir?: string;
++  limit?: string;
++}
++
++const SORTS: readonly SortField[] = ['created_at', 'total'];
++
++function intParam(name: string, v: string | undefined): number | undefined {
++  if (v === undefined || v === '') return undefined;
++  if (!/^\d{1,15}$/.test(v)) throw badRequest(`${name} must be a non-negative integer`);
++  return Number(v);
++}
++
++function timeParam(name: string, v: string | undefined): string | undefined {
++  if (v === undefined || v === '') return undefined;
++  if (!/^\d{4}-\d{2}-\d{2}(T[\d:.]+(Z|[+-]\d{2}:\d{2}))?$/.test(v) || Number.isNaN(Date.parse(v))) throw badRequest(`${name} must be an ISO date`);
++  return v;
++}
+ 
+ export function orderRoutes(app: FastifyInstance, deps: OrderDeps) {
+   app.post<{ Body: CreateOrderInput }>('/orders', async (req, reply) => {
+@@ -20,6 +47,35 @@ export function orderRoutes(app: FastifyInstance, deps: OrderDeps) {
+     return { orders, nextOffset: orders.length === limit ? offset + limit : null };
+   });
+ 
++  // Back-office search. Registered before /orders/:id so "search" is never parsed as an id.
++  app.get<{ Querystring: SearchQuery }>('/orders/search', async (req) => {
++    const qy = req.query;
++    const q = (qy.q ?? '').trim();
++    if (q.length > 100) throw badRequest('q is too long');
++    const sort = (qy.sort ?? 'created_at') as SortField;
++    if (!SORTS.includes(sort)) throw badRequest(`sort must be one of ${SORTS.join(', ')}`);
++    const dir = qy.dir ?? 'desc';
++    if (dir !== 'asc' && dir !== 'desc') throw badRequest('dir must be asc or desc');
++    const statuses = qy.status ? qy.status.split(',') : undefined;
++    if (statuses?.some((st) => !(ORDER_STATUSES as readonly string[]).includes(st))) throw badRequest('unknown status');
++    const limit = Math.min(intParam('limit', qy.limit) ?? 50, 100);
++    if (limit < 1) throw badRequest('limit must be at least 1');
++
++    const orders = await searchOrders(deps.pool, req.auth.tenantId, {
++      q: q || undefined,
++      statuses,
++      minTotal: intParam('minTotal', qy.minTotal),
++      maxTotal: intParam('maxTotal', qy.maxTotal),
++      from: timeParam('from', qy.from),
++      to: timeParam('to', qy.to),
++      sort,
++      dir,
++      limit,
++      customerId: req.auth.role === 'customer' ? req.auth.customerId! : undefined,
++    });
++    return { orders };
++  });
++
+   app.get<{ Params: { id: string } }>('/orders/:id', async (req) => {
+     const order = await getOrder(deps.pool, req.auth.tenantId, Number(req.params.id));
+     if (!order || (req.auth.role === 'customer' && order.customerId !== req.auth.customerId)) throw notFound();
+diff --git a/src/orders/search.ts b/src/orders/search.ts
+new file mode 100644
+index 0000000..276ed44
+--- /dev/null
++++ b/src/orders/search.ts
+@@ -0,0 +1,66 @@
++import type { Queryable } from '../lib/db.ts';
++import type { Order } from './repo.ts';
++
++export const ORDER_STATUSES = ['pending', 'paid', 'failed', 'refunded', 'cancelled', 'shipped'] as const;
++export type SortField = 'created_at' | 'total';
++
++export interface OrderSearch {
++  /** Free text: matches customer name or email (substring, case-insensitive), or an exact order id. */
++  q?: string;
++  statuses?: string[];
++  minTotal?: number;
++  maxTotal?: number;
++  /** ISO timestamps, inclusive `from`, exclusive `to`. */
++  from?: string;
++  to?: string;
++  sort: SortField;
++  dir: 'asc' | 'desc';
++  limit: number;
++  /** Set for customer keys: only that customer's orders. */
++  customerId?: number;
++}
++
++// Only these expressions can ever reach ORDER BY; user input picks a key, never SQL.
++const SORT_SQL: Record<SortField, string> = { created_at: 'o.created_at', total: 'o.total_minor' };
++
++/** Escapes LIKE metacharacters so user input is matched literally (used with ESCAPE '\'). */
++export function escapeLike(s: string): string {
++  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
++}
++
++const COLS = `o.id, o.tenant_id AS "tenantId", o.customer_id AS "customerId", o.status, o.currency,
++  o.total_minor AS "totalMinor", o.created_at AS "createdAt", c.name AS "customerName", c.email AS "customerEmail"`;
++
++export type OrderSearchRow = Order & { customerName: string; customerEmail: string };
++
++export async function searchOrders(db: Queryable, tenantId: string, s: OrderSearch): Promise<OrderSearchRow[]> {
++  const params: unknown[] = [tenantId];
++  const bind = (v: unknown) => {
++    params.push(v);
++    return `$${params.length}`;
++  };
++  const where = ['o.tenant_id = $1'];
++
++  if (s.customerId !== undefined) where.push(`o.customer_id = ${bind(s.customerId)}`);
++  if (s.q) {
++    const pattern = bind(`%${escapeLike(s.q)}%`);
++    const any = [`c.name ILIKE ${pattern} ESCAPE '\\'`, `c.email ILIKE ${pattern} ESCAPE '\\'`];
++    if (/^\d{1,15}$/.test(s.q)) any.push(`o.id = ${bind(Number(s.q))}`);
++    where.push(`(${any.join(' OR ')})`);
++  }
++  if (s.statuses && s.statuses.length > 0) where.push(`o.status = ANY(${bind(s.statuses)}::text[])`);
++  if (s.minTotal !== undefined) where.push(`o.total_minor >= ${bind(s.minTotal)}`);
++  if (s.maxTotal !== undefined) where.push(`o.total_minor <= ${bind(s.maxTotal)}`);
++  if (s.from) where.push(`o.created_at >= ${bind(s.from)}::timestamptz`);
++  if (s.to) where.push(`o.created_at < ${bind(s.to)}::timestamptz`);
++
++  const dir = s.dir === 'asc' ? 'ASC' : 'DESC';
++  const sql = `SELECT ${COLS}
++    FROM orders o
++    JOIN customers c ON c.id = o.customer_id AND c.tenant_id = o.tenant_id
++    WHERE ${where.join(' AND ')}
++    ORDER BY ${SORT_SQL[s.sort]} ${dir}, o.id ${dir}
++    LIMIT ${bind(s.limit)}`;
++  const { rows } = await db.query<OrderSearchRow>(sql, params);
++  return rows;
++}
+diff --git a/test/order-search.test.ts b/test/order-search.test.ts
+new file mode 100644
+index 0000000..8fe84e6
+--- /dev/null
++++ b/test/order-search.test.ts
+@@ -0,0 +1,69 @@
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++import { buildApp } from '../src/app.ts';
++import { escapeLike } from '../src/orders/search.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createApiKey, createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let app: ReturnType<typeof buildApp>;
++let staff: string;
++let ada: number;
++let bob: number;
++const ids: Record<string, number> = {};
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  app = buildApp({ pool: db.pool, redis: r.redis, config: { paymentWebhookSecret: 'x' } });
++  await createTenant(db.pool, 'acme');
++  staff = await createApiKey(db.pool, 'acme');
++  ada = await createCustomer(db.pool, 'acme', 'Ada Lovelace');
++  bob = await createCustomer(db.pool, 'acme', 'Bob Stone');
++  ids.a1 = await insertOrderRow(db.pool, 'acme', ada, { total: 1500, status: 'paid', createdAt: '2026-11-01T10:00:00Z' });
++  ids.a2 = await insertOrderRow(db.pool, 'acme', ada, { total: 9900, status: 'pending', createdAt: '2026-11-02T10:00:00Z' });
++  ids.b1 = await insertOrderRow(db.pool, 'acme', bob, { total: 500, status: 'paid', createdAt: '2026-11-03T10:00:00Z' });
++});
++
++afterAll(async () => {
++  await app.close();
++  await r.close();
++  await db.close();
++});
++
++const search = (qs: string, key = staff) => app.inject({ method: 'GET', url: `/orders/search?${qs}`, headers: { 'x-api-key': key } });
++const idsOf = (res: { json(): { orders: { id: number }[] } }) => res.json().orders.map((o) => o.id);
++
++describe('GET /orders/search', () => {
++  it('matches customer name case-insensitively', async () => {
++    expect(idsOf(await search('q=lovelace'))).toEqual([ids.a2, ids.a1]);
++  });
++
++  it('matches an exact order id', async () => {
++    expect(idsOf(await search(`q=${ids.b1}`))).toEqual([ids.b1]);
++  });
++
++  it('filters by status and total and sorts by total', async () => {
++    expect(idsOf(await search('status=paid&sort=total&dir=asc'))).toEqual([ids.b1, ids.a1]);
++    expect(idsOf(await search('minTotal=1000&maxTotal=5000'))).toEqual([ids.a1]);
++  });
++
++  it('filters by date range', async () => {
++    expect(idsOf(await search('from=2026-11-02&to=2026-11-03'))).toEqual([ids.a2]);
++  });
++
++  it('only shows a customer their own orders', async () => {
++    const key = await createApiKey(db.pool, 'acme', 'customer', bob);
++    expect(idsOf(await search('q=a', key))).toEqual([ids.b1]);
++  });
++
++  it('rejects unknown sort fields and statuses', async () => {
++    expect((await search('sort=name')).statusCode).toBe(400);
++    expect((await search('status=paid,unknown')).statusCode).toBe(400);
++  });
++
++  it('escapes LIKE wildcards', () => {
++    expect(escapeLike('50%_off\\')).toBe('50\\%\\_off\\\\');
++  });
++});

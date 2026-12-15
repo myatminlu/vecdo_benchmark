@@ -1,0 +1,223 @@
+diff --git a/db/migrations/003_event_outbox.sql b/db/migrations/003_event_outbox.sql
+new file mode 100644
+index 0000000..dc11eca
+--- /dev/null
++++ b/db/migrations/003_event_outbox.sql
+@@ -0,0 +1,11 @@
++-- Transactional outbox. Rows are written in the same transaction as the change they describe and
++-- moved to the Redis events queue by the outbox relay (src/lib/outbox.ts).
++CREATE TABLE event_outbox (
++  id           bigserial PRIMARY KEY,
++  tenant_id    text NOT NULL,
++  type         text NOT NULL,
++  payload      jsonb NOT NULL,
++  created_at   timestamptz NOT NULL DEFAULT now(),
++  published_at timestamptz
++);
++CREATE INDEX event_outbox_unpublished_idx ON event_outbox (id) WHERE published_at IS NULL;
+diff --git a/src/cli/index.ts b/src/cli/index.ts
+index e64e6dd..d2dd971 100644
+--- a/src/cli/index.ts
++++ b/src/cli/index.ts
+@@ -1,6 +1,8 @@
+ import { loadConfig } from '../lib/config.ts';
+ import { createPool } from '../lib/db.ts';
+ import { migrate } from '../lib/migrate.ts';
++import { runOutboxRelay } from '../lib/outbox.ts';
++import { createRedis } from '../lib/redis.ts';
+ import { dailySales } from '../reports/daily.ts';
+ 
+ type Command = (args: string[]) => Promise<void>;
+@@ -16,6 +18,22 @@ const commands: Record<string, Command> = {
+     }
+   },
+ 
++  /** Long-running: moves outbox events to the events queue. Run one or more per environment. */
++  async 'relay-outbox'() {
++    const config = loadConfig();
++    const pool = createPool(config.databaseUrl);
++    const redis = createRedis(config.redisUrl);
++    const ac = new AbortController();
++    process.once('SIGTERM', () => ac.abort());
++    process.once('SIGINT', () => ac.abort());
++    try {
++      await runOutboxRelay({ pool, redis, log: (m, e) => console.error(m, e) }, ac.signal);
++    } finally {
++      redis.disconnect();
++      await pool.end();
++    }
++  },
++
+   async report([tenantId, day]) {
+     if (!tenantId || !day) throw new Error('usage: report <tenantId> <YYYY-MM-DD>');
+     const pool = createPool(loadConfig().databaseUrl);
+diff --git a/src/invoices/service.ts b/src/invoices/service.ts
+index 83ce435..3476541 100644
+--- a/src/invoices/service.ts
++++ b/src/invoices/service.ts
+@@ -1,5 +1,6 @@
+ import type { Pool } from '../lib/db.ts';
+ import { withTransaction } from '../lib/db.ts';
++import { addToOutbox } from '../lib/outbox.ts';
+ import { applyBasisPoints } from '../lib/money.ts';
+ import { badRequest, notFound } from '../lib/errors.ts';
+ import { getOrder, itemsForOrder } from '../orders/repo.ts';
+@@ -43,6 +44,17 @@ export async function createInvoiceForOrder(pool: Pool, tenantId: string, orderI
+         l.amountMinor,
+       ]);
+     }
++
++    // Accounting sync and the invoice email consume this. Written in this transaction, so the event
++    // exists exactly when the invoice does.
++    await addToOutbox(client, tenantId, 'invoice.issued', {
++      invoiceId: invoice.id,
++      number: invoice.number,
++      orderId: order.id,
++      customerId: order.customerId,
++      currency: order.currency,
++      totalMinor: total,
++    });
+     return { invoice, lines };
+   });
+ }
+diff --git a/src/lib/outbox.ts b/src/lib/outbox.ts
+new file mode 100644
+index 0000000..22e0649
+--- /dev/null
++++ b/src/lib/outbox.ts
+@@ -0,0 +1,66 @@
++import type { Pool, Queryable } from './db.ts';
++import { withTransaction } from './db.ts';
++import type { Redis } from './redis.ts';
++import { EVENTS_KEY, type Job } from './queue.ts';
++
++/**
++ * Records an event in the outbox. Call it with the transaction client of the change the event
++ * describes, so the event exists if and only if the change committed.
++ */
++export async function addToOutbox(tx: Queryable, tenantId: string, type: string, payload: unknown): Promise<void> {
++  await tx.query('INSERT INTO event_outbox (tenant_id, type, payload) VALUES ($1, $2, $3)', [tenantId, type, JSON.stringify(payload)]);
++}
++
++interface OutboxRow {
++  id: string; // bigint
++  tenant_id: string;
++  type: string;
++  payload: unknown;
++  created_at: Date;
++}
++
++/**
++ * Moves up to `batch` unpublished events to the events queue. Returns how many it moved.
++ *
++ * Delivery is at least once: if the process dies between the LPUSH and the COMMIT, the same events are
++ * pushed again by the next run. Each event carries a stable id (`evt_<outbox id>`) so consumers can
++ * drop duplicates. Several relays can run at once; SKIP LOCKED gives each a different set of rows.
++ * Events from different batches may arrive out of order.
++ */
++export async function relayOutbox(pool: Pool, redis: Redis, batch = 100): Promise<number> {
++  return withTransaction(pool, async (client) => {
++    const { rows } = await client.query<OutboxRow>(
++      `SELECT id, tenant_id, type, payload, created_at FROM event_outbox
++        WHERE published_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`,
++      [batch],
++    );
++    if (rows.length === 0) return 0;
++    const events: Job[] = rows.map((r) => ({
++      id: `evt_${r.id}`,
++      type: r.type,
++      tenantId: r.tenant_id,
++      payload: r.payload,
++      enqueuedAt: r.created_at.toISOString(),
++    }));
++    // One LPUSH with all values keeps their order and is atomic on the Redis side. If it throws, the
++    // transaction rolls back and the rows stay unpublished for the next run.
++    await redis.lpush(EVENTS_KEY, ...events.map((e) => JSON.stringify(e)));
++    await client.query('UPDATE event_outbox SET published_at = now() WHERE id = ANY($1::bigint[])', [rows.map((r) => r.id)]);
++    return rows.length;
++  });
++}
++
++/** Runs the relay until `signal` aborts. Errors are logged and retried after a pause. */
++export async function runOutboxRelay(deps: { pool: Pool; redis: Redis; log?: (msg: string, extra?: unknown) => void }, signal: AbortSignal): Promise<void> {
++  while (!signal.aborted) {
++    let moved = 0;
++    try {
++      moved = await relayOutbox(deps.pool, deps.redis);
++    } catch (err) {
++      deps.log?.('outbox relay failed', { err: (err as Error).message });
++      await new Promise((r) => setTimeout(r, 1000));
++      continue;
++    }
++    if (moved === 0) await new Promise((r) => setTimeout(r, 200));
++  }
++}
+diff --git a/test/outbox.test.ts b/test/outbox.test.ts
+new file mode 100644
+index 0000000..ad3012d
+--- /dev/null
++++ b/test/outbox.test.ts
+@@ -0,0 +1,63 @@
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
++import { createInvoiceForOrder } from '../src/invoices/service.ts';
++import { relayOutbox } from '../src/lib/outbox.ts';
++import { EVENTS_KEY, takeBatch } from '../src/lib/queue.ts';
++import { setupTestDb, type TestDb } from './helpers/db.ts';
++import { setupTestRedis, type TestRedis } from './helpers/redis.ts';
++import { createCustomer, createTenant, insertOrderRow } from './helpers/fixtures.ts';
++
++let db: TestDb;
++let r: TestRedis;
++let customerId: number;
++
++beforeAll(async () => {
++  db = await setupTestDb();
++  r = await setupTestRedis();
++  await createTenant(db.pool, 'acme');
++  customerId = await createCustomer(db.pool, 'acme');
++});
++
++afterAll(async () => {
++  await r.close();
++  await db.close();
++});
++
++beforeEach(async () => {
++  await r.redis.del(EVENTS_KEY);
++});
++
++async function orderWithItem(total = 1000) {
++  const id = await insertOrderRow(db.pool, 'acme', customerId, { total });
++  await db.pool.query('INSERT INTO order_items (order_id, tenant_id, sku, qty, unit_price_minor) VALUES ($1, $2, $3, 1, $4)', [id, 'acme', 'MUG', total]);
++  return id;
++}
++
++describe('invoice.issued', () => {
++  it('is published once the relay runs', async () => {
++    const orderId = await orderWithItem(2500);
++    const { invoice } = await createInvoiceForOrder(db.pool, 'acme', orderId);
++    expect(await takeBatch(r.redis, 10, EVENTS_KEY)).toEqual([]);
++
++    expect(await relayOutbox(db.pool, r.redis)).toBeGreaterThanOrEqual(1);
++    const events = await takeBatch(r.redis, 10, EVENTS_KEY);
++    const ev = events.find((e) => e.type === 'invoice.issued' && (e.payload as { invoiceId: number }).invoiceId === invoice.id);
++    expect(ev).toMatchObject({ tenantId: 'acme', payload: { number: invoice.number, orderId, totalMinor: 2500, currency: 'USD' } });
++    expect(ev!.id).toMatch(/^evt_\d+$/);
++  });
++
++  it('is not published twice', async () => {
++    const orderId = await orderWithItem();
++    await createInvoiceForOrder(db.pool, 'acme', orderId);
++    await relayOutbox(db.pool, r.redis);
++    await takeBatch(r.redis, 100, EVENTS_KEY);
++    expect(await relayOutbox(db.pool, r.redis)).toBe(0);
++    expect(await takeBatch(r.redis, 100, EVENTS_KEY)).toEqual([]);
++  });
++
++  it('is not written when the invoice fails', async () => {
++    const before = await db.pool.query('SELECT count(*)::int AS n FROM event_outbox');
++    await expect(createInvoiceForOrder(db.pool, 'acme', 999999)).rejects.toThrow();
++    const after = await db.pool.query('SELECT count(*)::int AS n FROM event_outbox');
++    expect(after.rows[0].n).toBe(before.rows[0].n);
++  });
++});

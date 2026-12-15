@@ -1,0 +1,115 @@
+diff --git a/db/migrations/003_invoice_line_breakdown.sql b/db/migrations/003_invoice_line_breakdown.sql
+new file mode 100644
+index 0000000..5953d82
+--- /dev/null
++++ b/db/migrations/003_invoice_line_breakdown.sql
+@@ -0,0 +1,7 @@
++-- Per-line breakdown required for e-invoicing (EN 16931): each line carries its share of the
++-- order discount, its net amount, its tax and its gross amount.
++ALTER TABLE invoice_lines
++  ADD COLUMN discount_minor bigint NOT NULL DEFAULT 0,
++  ADD COLUMN net_minor      bigint NOT NULL DEFAULT 0,
++  ADD COLUMN tax_minor      bigint NOT NULL DEFAULT 0,
++  ADD COLUMN gross_minor    bigint NOT NULL DEFAULT 0;
+diff --git a/src/invoices/repo.ts b/src/invoices/repo.ts
+index d538ab4..900482d 100644
+--- a/src/invoices/repo.ts
++++ b/src/invoices/repo.ts
+@@ -17,7 +17,15 @@ export interface Invoice {
+ export interface InvoiceLine {
+   lineNo: number;
+   description: string;
++  /** qty x unit price, before discount. */
+   amountMinor: number;
++  /** This line's share of the order-level discount. */
++  discountMinor: number;
++  /** amountMinor - discountMinor. */
++  netMinor: number;
++  taxMinor: number;
++  /** netMinor + taxMinor. */
++  grossMinor: number;
+ }
+ 
+ export const INVOICE_COLS = `id, tenant_id AS "tenantId", number, customer_id AS "customerId", order_id AS "orderId", currency,
+@@ -30,7 +38,9 @@ export async function getInvoice(db: Queryable, tenantId: string, id: number): P
+ 
+ export async function getInvoiceLines(db: Queryable, invoiceId: number): Promise<InvoiceLine[]> {
+   const { rows } = await db.query<InvoiceLine>(
+-    'SELECT line_no AS "lineNo", description, amount_minor AS "amountMinor" FROM invoice_lines WHERE invoice_id = $1 ORDER BY line_no',
++    `SELECT line_no AS "lineNo", description, amount_minor AS "amountMinor", discount_minor AS "discountMinor",
++            net_minor AS "netMinor", tax_minor AS "taxMinor", gross_minor AS "grossMinor"
++       FROM invoice_lines WHERE invoice_id = $1 ORDER BY line_no`,
+     [invoiceId],
+   );
+   return rows;
+diff --git a/src/invoices/service.ts b/src/invoices/service.ts
+index 83ce435..8460331 100644
+--- a/src/invoices/service.ts
++++ b/src/invoices/service.ts
+@@ -34,14 +34,21 @@ export async function createInvoiceForOrder(pool: Pool, tenantId: string, orderI
+     );
+     const invoice = rows[0]!;
+ 
+-    const lines: InvoiceLine[] = items.map((it, idx) => ({ lineNo: idx + 1, description: `${it.sku} x ${it.qty}`, amountMinor: it.qty * it.unitPriceMinor }));
++    // Per-line breakdown for e-invoicing. The discount and tax rates are the same for every line,
++    // so each line gets the same percentage applied to its own amount.
++    const lines: InvoiceLine[] = items.map((it, idx) => {
++      const amountMinor = it.qty * it.unitPriceMinor;
++      const discountMinor = applyBasisPoints(amountMinor, discountBp);
++      const netMinor = amountMinor - discountMinor;
++      const taxMinor = applyBasisPoints(netMinor, taxRateBp);
++      return { lineNo: idx + 1, description: `${it.sku} x ${it.qty}`, amountMinor, discountMinor, netMinor, taxMinor, grossMinor: netMinor + taxMinor };
++    });
+     for (const l of lines) {
+-      await client.query('INSERT INTO invoice_lines (invoice_id, line_no, description, amount_minor) VALUES ($1, $2, $3, $4)', [
+-        invoice.id,
+-        l.lineNo,
+-        l.description,
+-        l.amountMinor,
+-      ]);
++      await client.query(
++        `INSERT INTO invoice_lines (invoice_id, line_no, description, amount_minor, discount_minor, net_minor, tax_minor, gross_minor)
++         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
++        [invoice.id, l.lineNo, l.description, l.amountMinor, l.discountMinor, l.netMinor, l.taxMinor, l.grossMinor],
++      );
+     }
+     return { invoice, lines };
+   });
+diff --git a/test/invoices.test.ts b/test/invoices.test.ts
+index 6da840a..9a274f1 100644
+--- a/test/invoices.test.ts
++++ b/test/invoices.test.ts
+@@ -1,5 +1,6 @@
+ import { afterAll, beforeAll, expect, it } from 'vitest';
+ import { createInvoiceForOrder } from '../src/invoices/service.ts';
++import { getInvoiceLines } from '../src/invoices/repo.ts';
+ import { createOrder } from '../src/orders/service.ts';
+ import { runWithContext } from '../src/lib/context.ts';
+ import { setupTestDb, type TestDb } from './helpers/db.ts';
+@@ -39,3 +40,26 @@ it('numbers invoices sequentially per tenant', async () => {
+   const b = await createInvoiceForOrder(db.pool, 'acme', (await order([{ sku: 'MUG', qty: 1 }])).id);
+   expect(Number(b.invoice.number.slice(4))).toBe(Number(a.invoice.number.slice(4)) + 1);
+ });
++
++it('breaks each line down into discount, net, tax and gross', async () => {
++  const o = await order([{ sku: 'MUG', qty: 2 }, { sku: 'TEE', qty: 1 }]);
++  const { invoice, lines } = await createInvoiceForOrder(db.pool, 'acme', o.id, { discountBp: 1000 });
++  expect(lines).toEqual([
++    { lineNo: 1, description: 'MUG x 2', amountMinor: 2500, discountMinor: 250, netMinor: 2250, taxMinor: 225, grossMinor: 2475 },
++    { lineNo: 2, description: 'TEE x 1', amountMinor: 2000, discountMinor: 200, netMinor: 1800, taxMinor: 180, grossMinor: 1980 },
++  ]);
++  // Lines reconcile with the invoice header.
++  expect(lines.reduce((s, l) => s + l.discountMinor, 0)).toBe(invoice.discountMinor);
++  expect(lines.reduce((s, l) => s + l.taxMinor, 0)).toBe(invoice.taxMinor);
++  expect(lines.reduce((s, l) => s + l.grossMinor, 0)).toBe(invoice.totalMinor);
++
++  const stored = await getInvoiceLines(db.pool, invoice.id);
++  expect(stored).toEqual(lines);
++});
++
++it('handles a single line with no discount', async () => {
++  const o = await order([{ sku: 'TEE', qty: 3 }]);
++  const { invoice, lines } = await createInvoiceForOrder(db.pool, 'acme', o.id);
++  expect(lines).toEqual([{ lineNo: 1, description: 'TEE x 3', amountMinor: 6000, discountMinor: 0, netMinor: 6000, taxMinor: 600, grossMinor: 6600 }]);
++  expect(invoice.totalMinor).toBe(6600);
++});
